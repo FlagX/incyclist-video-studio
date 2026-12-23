@@ -1,28 +1,36 @@
 import { type PointerEvent, useEffect, useRef, useState } from 'react'
-import type { Interval } from '../../core/types'
+import { gradientAt } from '../../core/track'
+import type { Cut, Interval } from '../../core/types'
+import { gradientColor } from './gradient'
 import { clock, duration, km, num, t } from './i18n'
-import { addCorrection, addCut, addSegment, currentSample, endGroup, fullRange, removeItem, seek, setView, splitSegment, updateCut, updateSegment, useStudio } from './store'
+import { addCandidate, addCut, currentSample, endGroup, fullRange, matchTime, openCandidate, seek, setEdge, setStep, setView, showRange, toggleCut, updateCut, useStudio } from './store'
 
-const RULER = 18, SEGMENTS = 24, CLIPS = 16, GAP = 4
-const TOP = RULER + SEGMENTS + CLIPS + 2 * GAP
+const RULER = 18, CANDIDATES = 24, CLIPS = 16, STOPS = 20, GAP = 4
+const CLIP_Y = RULER + CANDIDATES + GAP, STOP_Y = CLIP_Y + CLIPS + GAP, TOP = STOP_Y + STOPS + GAP
+/** stops stay large enough to be clicked when zoomed out */
+const CHIP = 18
 const EDGE = 5
 
-const C = { text: '#93a1af', grid: '#2a323b', segment: '#1f9d55', off: '#4b5661', clip: '#1d7fd1', cut: '#e67e22', speed: '#5dade2', ele: '#a3b18a', raw: '#c0392b', select: '#f1c40f', cursor: '#ffffff' }
+const C = { text: '#93a1af', grid: '#2a323b', candidate: '#1f9d55', off: '#4b5661', clip: '#1d7fd1', cut: '#e67e22', speed: '#5dade2', ele: '#a3b18a', raw: '#c0392b', select: '#f1c40f', cursor: '#ffffff' }
 
-type Drag = { kind: 'select', from: number } | { kind: 'edge', id: string, type: 'cut' | 'segment', edge: 't0' | 't1' } | { kind: 'pan', x: number, view: Interval }
+type Drag = { kind: 'select', from: number } | { kind: 'edge', id: string, type: 'cut' | 'candidate', edge: 't0' | 't1' } | { kind: 'pan', x: number, view: Interval }
 
 export const Timeline = () => {
     const state = useStudio()
-    const { track, points, placements, project, time, view, selection, selectedId } = state
+    const { track, points, placements, project, time, view, selection, selectedId, tool, tab, activeId } = state
+    const active = tab === 'candidates' ? project.candidates.find(c => c.id === activeId) : undefined
     const canvas = useRef<HTMLCanvasElement>(null)
     const drag = useRef<Drag>(undefined)
     const downX = useRef(0)
     const [size, setSize] = useState({ w: 800, h: 220 })
     const [hover, setHover] = useState<{ x: number, t: number }>()
-    const [delta, setDelta] = useState(5)
 
     const x = (time: number) => (time - view.t0) / (view.t1 - view.t0) * size.w
     const timeAt = (px: number) => view.t0 + px / size.w * (view.t1 - view.t0)
+    const chip = (c: Cut) => {
+        const a = x(c.t0), b = x(c.t1), missing = Math.max(0, CHIP - (b - a)) / 2
+        return { a: a - missing, b: b + missing }
+    }
     const chartH = (size.h - TOP - GAP) / 2
 
     useEffect(() => {
@@ -80,42 +88,56 @@ export const Timeline = () => {
             g.fillStyle = C.grid; g.fillRect(px, RULER - 4, 1, size.h)
             g.fillStyle = C.text; g.fillText(duration(s), px + 4, RULER / 2)
         }
-        // segments and recordings
-        for (const s of project.segments) {
-            const b = box(s, RULER, SEGMENTS, s.enabled ? C.segment : C.off)
+        for (const c of project.candidates) {
+            const b = box(c, RULER, CANDIDATES, c.enabled || c.id === active?.id ? C.candidate : C.off)
             if (!b) continue
-            label(s.name, b.a, b.w, RULER + SEGMENTS / 2)
-            if (s.id === selectedId) { g.strokeStyle = C.cursor; g.lineWidth = 2; g.strokeRect(b.a + 1, RULER + 1, b.w - 2, SEGMENTS - 2) }
-            const p = x(s.previewT)
-            g.fillStyle = '#fff'; g.beginPath(); g.moveTo(p - 4, RULER); g.lineTo(p + 4, RULER); g.lineTo(p, RULER + 6); g.fill()
+            label(c.name, b.a, b.w, RULER + CANDIDATES / 2)
+            for (const p of c.parts) box(p, RULER + CANDIDATES - 4, 3, '#fff')
+            if (c.id === active?.id) { g.strokeStyle = C.cursor; g.lineWidth = 2; g.strokeRect(b.a + 1, RULER + 1, b.w - 2, CANDIDATES - 2) }
         }
-        const clipY = RULER + SEGMENTS + GAP
-        placements.forEach(p => {
-            const b = box({ t0: p.t0, t1: p.t1 - (view.t1 - view.t0) / size.w }, clipY, CLIPS, C.clip)
-            if (b) label(p.rec.name, b.a, b.w, clipY + CLIPS / 2)
+        placements.forEach((p, i) => {
+            const b = box({ t0: p.t0, t1: p.t1 - (view.t1 - view.t0) / size.w }, CLIP_Y, CLIPS, C.clip)
+            if (b) label(`#${i + 1} ${p.rec.name}`, b.a, b.w, CLIP_Y + CLIPS / 2)
         })
+        g.textAlign = 'center'
+        for (const r of project.sync.references) g.fillText('📍', x(r.t), CLIP_Y + 4)
+        g.textAlign = 'left'
 
         const speedY = TOP, eleY = TOP + chartH + GAP
         if (track) {
-            const chart = (value: (i: number) => number, min: number, max: number, top: number, color: string, fill: boolean) => {
+            const chart = (values: Float64Array, factor: number, min: number, max: number, top: number, color: string, fill: boolean) => {
                 const y = (v: number) => top + chartH - 3 - (Math.min(max, Math.max(min, v)) - min) / (max - min) * (chartH - 8)
                 g.beginPath()
                 const n = track.dist.length
                 for (let px = 0; px <= size.w; px++) {
-                    const i = Math.round(timeAt(px) - track.t0)
-                    if (i < 0 || i >= n) continue
-                    g.lineTo(px, y(value(i)))
+                    const i = timeAt(px) - track.t0, k = Math.floor(i)
+                    if (i < 0 || i > n - 1) continue
+                    g.lineTo(px, y((values[k] + ((values[k + 1] ?? values[k]) - values[k]) * (i - k)) * factor))
                 }
                 g.strokeStyle = color; g.lineWidth = 1.5; g.stroke()
                 if (fill) { g.lineTo(Math.min(size.w, x(track.t1)), top + chartH); g.lineTo(Math.max(0, x(track.t0)), top + chartH); g.globalAlpha = 0.18; g.fillStyle = color; g.fill(); g.globalAlpha = 1 }
                 return y
             }
             let max = 1, low = Infinity, high = -Infinity
-            for (let i = 0; i < track.dist.length; i++) { max = Math.max(max, track.speed[i] * 3.6); low = Math.min(low, track.ele[i]); high = Math.max(high, track.ele[i]) }
+            const first = Math.max(0, Math.floor(view.t0 - track.t0)), last = Math.min(track.dist.length - 1, Math.ceil(view.t1 - track.t0))
+            for (let i = first; i <= last; i++) { max = Math.max(max, track.speed[i] * 3.6); low = Math.min(low, track.ele[i]); high = Math.max(high, track.ele[i]) }
             const pad = Math.max(5, (high - low) * 0.1)
             max = Math.min(100, Math.ceil(max / 10) * 10)
-            chart(i => track.speed[i] * 3.6, 0, max, speedY, C.speed, true)
-            const y = chart(i => track.ele[i], low - pad, high + pad, eleY, C.ele, true)
+            chart(track.speed, 3.6, 0, max, speedY, C.speed, true)
+            const y = chart(track.ele, 1, low - pad, high + pad, eleY, C.ele, false)
+            for (let px = 0; px <= size.w; px++) {
+                const i = Math.round(timeAt(px) - track.t0)
+                if (i < 0 || i >= track.dist.length) continue
+                const top = y(track.ele[i])
+                g.fillStyle = gradientColor(gradientAt(track, track.dist[i], 40)); g.globalAlpha = 0.85; g.fillRect(px, top + 1, 1, eleY + chartH - top - 1)
+            }
+            g.globalAlpha = 1
+            for (const c of project.corrections) {
+                if (c.kind !== 'climb-start' && c.kind !== 'climb-end') continue
+                const px = x(c.t), dir = c.kind === 'climb-start' ? 1 : -1
+                g.fillStyle = '#fff'; g.fillRect(px - 0.5, eleY, 1, chartH)
+                g.beginPath(); g.moveTo(px, eleY + 2); g.lineTo(px + 9 * dir, eleY + 7); g.lineTo(px, eleY + 12); g.fill()
+            }
             g.beginPath()
             const every = Math.max(1, Math.floor(points.length * (view.t1 - view.t0) / (range.t1 - range.t0) / size.w / 2))
             points.forEach((p, i) => { if (i % every === 0 && p.ele !== undefined && p.t >= view.t0 && p.t <= view.t1) g.lineTo(x(p.t), y(p.ele)) })
@@ -125,25 +147,41 @@ export const Timeline = () => {
             g.fillText(`${num(high)} m`, 6, eleY + 8); g.fillText(`${num(low)} m`, 6, eleY + chartH - 8)
         }
         for (const c of project.cuts) {
-            g.globalAlpha = c.enabled ? 0.4 : 0.12
-            const b = box(c, clipY, size.h - clipY, C.cut)
+            if (c.enabled) { g.globalAlpha = 0.28; box(c, TOP, size.h - TOP, C.cut); g.globalAlpha = 1 }
+            const { a, b } = chip(c)
+            if (b < 0 || a > size.w) continue
+            g.beginPath(); g.roundRect(a + 1, STOP_Y + 1, b - a - 2, STOPS - 2, 4)
+            if (c.enabled) { g.fillStyle = C.cut; g.fill() }
+            else { g.strokeStyle = C.cut; g.lineWidth = 1.5; g.stroke() }
+            if (c.id === selectedId) { g.strokeStyle = C.cursor; g.lineWidth = 2; g.stroke() }
+            g.fillStyle = c.enabled ? '#1b1207' : C.cut; g.textAlign = 'center'; g.fillText(c.enabled ? '✂' : '⏸', (a + b) / 2, STOP_Y + STOPS / 2 + 1); g.textAlign = 'left'
+        }
+        if (active) {
+            g.globalAlpha = 0.6
+            box({ t0: view.t0 - 1, t1: active.t0 }, CLIP_Y, size.h - CLIP_Y, '#14181d'); box({ t0: active.t1, t1: view.t1 + 1 }, CLIP_Y, size.h - CLIP_Y, '#14181d')
             g.globalAlpha = 1
-            if (b && c.id === selectedId) { g.strokeStyle = C.cut; g.lineWidth = 2; g.strokeRect(b.a, clipY + 1, b.w, size.h - clipY - 2) }
         }
         if (selection) { g.globalAlpha = 0.3; box(selection, RULER, size.h - RULER, C.select); g.globalAlpha = 1 }
         g.fillStyle = C.cursor; g.fillRect(x(time) - 0.5, 0, 1.5, size.h)
-    }, [track, points, placements, project, time, view, selection, selectedId, size])
+    }, [track, points, placements, project, time, view, selection, selectedId, size, active])
 
-    const hit = (px: number, py: number): { id: string, type: 'cut' | 'segment', edge?: 't0' | 't1' } | undefined => {
-        const inSegments = py >= RULER && py < RULER + SEGMENTS
-        const list = inSegments ? project.segments : py > RULER + SEGMENTS ? project.cuts : []
-        const type = inSegments ? 'segment' as const : 'cut' as const
-        for (const i of list) {
-            if (Math.abs(px - x(i.t0)) <= EDGE) return { id: i.id, type, edge: 't0' }
-            if (Math.abs(px - x(i.t1)) <= EDGE) return { id: i.id, type, edge: 't1' }
+    const edgeOf = (px: number, i: Interval) => Math.abs(px - x(i.t0)) <= EDGE ? 't0' as const : Math.abs(px - x(i.t1)) <= EDGE ? 't1' as const : undefined
+    const hit = (px: number, py: number): { id: string, type: 'cut' | 'candidate', chip?: boolean, edge?: 't0' | 't1' } | undefined => {
+        if (tool === 'match') return undefined
+        if (py >= RULER && py < RULER + CANDIDATES) {
+            // the open one first: its edges can lie on those of its neighbours
+            const list = active ? [active, ...project.candidates.filter(c => c !== active)] : project.candidates
+            const c = list.find(c => edgeOf(px, c)) ?? list.find(c => px > x(c.t0) && px < x(c.t1))
+            return c && { id: c.id, type: 'candidate', edge: edgeOf(px, c) }
         }
-        const inside = list.find(i => px > x(i.t0) && px < x(i.t1))
-        return inside && { id: inside.id, type }
+        if (py >= STOP_Y && py < STOP_Y + STOPS) {
+            // zoomed out on a long ride they overlap: the closest one is meant
+            const distance = (c: Cut) => Math.abs(px - (chip(c).a + chip(c).b) / 2)
+            const c = project.cuts.filter(c => px >= chip(c).a && px <= chip(c).b).sort((a, b) => distance(a) - distance(b))[0]
+            return c && { id: c.id, type: 'cut', chip: true, edge: x(c.t1) - x(c.t0) > 4 * EDGE ? edgeOf(px, c) : undefined }
+        }
+        const c = py >= TOP ? project.cuts.find(c => c.id === selectedId && edgeOf(px, c)) : undefined
+        return c && { id: c.id, type: 'cut', edge: edgeOf(px, c) }
     }
 
     const position = (e: PointerEvent) => {
@@ -157,31 +195,38 @@ export const Timeline = () => {
         if (e.button === 1 || e.altKey) drag.current = { kind: 'pan', x: px, view }
         else if (target?.edge) drag.current = { kind: 'edge', id: target.id, type: target.type, edge: target.edge }
         else drag.current = { kind: 'select', from: timeAt(px) }
-        useStudio.setState({ selectedId: target?.id, playing: false })
+        useStudio.setState({ selectedId: target?.type === 'cut' ? target.id : undefined, playing: false })
     }
     const move = (e: PointerEvent) => {
         const { px, py } = position(e), at = timeAt(px), d = drag.current
         setHover({ x: px, t: at })
-        if (!d) { canvas.current!.style.cursor = hit(px, py)?.edge ? 'ew-resize' : 'default'; return }
+        if (!d) { const target = hit(px, py); canvas.current!.style.cursor = tool === 'match' ? 'crosshair' : target?.edge ? 'ew-resize' : target ? 'pointer' : 'default'; return }
         if (d.kind === 'pan') {
             const shift = (d.x - px) / size.w * (d.view.t1 - d.view.t0)
             setView({ t0: d.view.t0 + shift, t1: d.view.t1 + shift })
         }
         else if (d.kind === 'edge') {
-            const list: (Interval & { id: string })[] = d.type === 'cut' ? project.cuts : project.segments
-            const item = list.find(i => i.id === d.id)
+            if (Math.abs(px - downX.current) <= 2) return
+            const group = `edge-${d.id}-${d.edge}`
+            if (d.type === 'candidate') { setEdge(d.id, d.edge, at, group); seek(at); return }
+            const item = project.cuts.find(i => i.id === d.id)
             if (!item) return
-            const value = d.edge === 't0' ? Math.min(at, item.t1 - 1) : Math.max(at, item.t0 + 1);
-            (d.type === 'cut' ? updateCut : updateSegment)(d.id, { [d.edge]: value }, `edge-${d.id}-${d.edge}`)
+            const value = d.edge === 't0' ? Math.min(at, item.t1 - 1) : Math.max(at, item.t0 + 1)
+            updateCut(d.id, { [d.edge]: value }, group)
             seek(value)
         }
         else if (Math.abs(px - downX.current) > 4) useStudio.setState({ selection: { t0: Math.min(d.from, at), t1: Math.max(d.from, at) } })
     }
     const up = (e: PointerEvent) => {
-        const { px } = position(e), d = drag.current
+        const { px, py } = position(e), d = drag.current
         drag.current = undefined
         endGroup()
-        if (d?.kind === 'select' && Math.abs(px - downX.current) <= 4) { seek(timeAt(px)); useStudio.setState({ selection: undefined }) }
+        if (!d || d.kind === 'pan' || Math.abs(px - downX.current) > (d.kind === 'edge' ? 2 : 4)) return
+        if (tool === 'match') { matchTime(timeAt(px)); return }
+        const target = hit(px, py)
+        if (target?.chip) { toggleCut(target.id); return }
+        if (target?.type === 'candidate' && target.id !== active?.id) { openCandidate(target.id); return }
+        seek(timeAt(px)); useStudio.setState({ selection: undefined })
     }
 
     const h = hover && currentSample(track, hover.t)
@@ -193,28 +238,21 @@ export const Timeline = () => {
                 ? <>
                     <strong>{duration(selection.t1 - selection.t0)}{sel && ` · ${km(sel.b.dist - sel.a.dist)}`}</strong>
                     <button className="primary" onClick={() => addCut(selection)}>{t('Herausschneiden', 'Cut out')} <kbd>X</kbd></button>
-                    <button onClick={() => addSegment(selection)}>{t('Als Abschnitt', 'As segment')} <kbd>S</kbd></button>
-                    {track && <>
-                        <i />
-                        <button onClick={() => addCorrection({ kind: 'straight', ...selection })} title={t('Ersetzt die Positionen durch eine gerade Linie', 'Replaces the positions by a straight line')}>{t('GPS begradigen', 'Straighten GPS')}</button>
-                        <button onClick={() => addCorrection({ kind: 'ele-linear', ...selection })} title={t('Konstante Steigung, z.B. für Tunnel und Brücken', 'Constant gradient, e.g. for tunnels and bridges')}>{t('Höhe linear', 'Linear elevation')}</button>
-                        <button onClick={() => addCorrection({ kind: 'ele-shift', ...selection, delta })}>{t('Höhe ändern um', 'Change elevation by')}</button>
-                        <input type="number" value={delta} step={1} onChange={e => setDelta(Number(e.target.value))} aria-label={t('Meter', 'metres')} /> m
-                    </>}
+                    <button onClick={() => { addCandidate(selection); useStudio.setState({ selection: undefined }) }}>{t('Als neuer Kandidat', 'As new candidate')} <kbd>S</kbd></button>
+                    {active && <button onClick={() => setStep('track')}>{t('Höhe/Geschwindigkeit korrigieren', 'Correct elevation/speed')}</button>}
                     <button className="right" onClick={() => setView(selection)}>{t('Auswahl zeigen', 'Show selection')}</button>
                 </>
                 : <>
                     <span className="muted">{track
-                        ? t('Ziehen: Bereich wählen · Ränder ziehen: Schnitt/Abschnitt ändern · Mausrad: Zoom · Umschalt+Mausrad: verschieben', 'Drag: select a range · drag edges: change cut/segment · wheel: zoom · shift+wheel: scroll')
+                        ? t('✂ anklicken: Stopp entfernen oder behalten · Ziehen: Bereich wählen · Mausrad: Zoom · Umschalt+Mausrad: verschieben', 'Click ✂: remove or keep a stop · drag: select a range · wheel: zoom · shift+wheel: scroll')
                         : t('Hier erscheinen Geschwindigkeit und Höhenprofil', 'Speed and elevation will appear here')}</span>
-                    {selectedId && <button onClick={() => removeItem(selectedId)}>{t('Markierung löschen', 'Delete selected')} <kbd>{t('Entf', 'Del')}</kbd></button>}
-                    {project.segments.some(s => time > s.t0 + 5 && time < s.t1 - 5) && <button className="right" onClick={splitSegment}>{t('Abschnitt hier teilen', 'Split segment here')}</button>}
-                    <button className={project.segments.some(s => time > s.t0 + 5 && time < s.t1 - 5) ? '' : 'right'} onClick={() => setView(fullRange())}>{t('Alles zeigen', 'Show all')}</button>
+                    {active && <button className="right" onClick={() => showRange(active)}>{t('Kandidat zeigen', 'Show candidate')}</button>}
+                    <button className={active ? '' : 'right'} onClick={() => setView(fullRange())}>{t('Alles zeigen', 'Show all')}</button>
                 </>}
         </div>
         <div className="canvas">
             <canvas ref={canvas} style={{ width: size.w, height: size.h }} onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerLeave={() => setHover(undefined)} />
-            {hover && h && <span className="tip" style={{ left: Math.min(size.w - 230, hover.x + 12) }}>{clock(hover.t)} · {km(h.dist)} · {num(h.speed * 3.6)} km/h · {num(h.ele)} m</span>}
+            {hover && h && <span className="tip" style={{ left: Math.min(size.w - 280, hover.x + 12) }}>{clock(hover.t)} · {km(h.dist)} · {num(h.speed * 3.6)} km/h · {num(h.ele)} m · {num(gradientAt(track!, h.dist), 1)} %</span>}
         </div>
     </section>
 }

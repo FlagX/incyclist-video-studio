@@ -13,3 +13,9 @@ export const duration = (s: number) => {
     return `${h ? `${h}:` : ''}${String(m).padStart(h ? 2 : 1, '0')}:${String(v % 60).padStart(2, '0')}`
 }
 export const clock = (time: number) => new Date(time * 1000).toLocaleTimeString(lang)
+
+/** 1:23:45, 23:45 or 45 -> seconds */
+export const parseDuration = (text: string): number | undefined => {
+    const parts = text.trim().split(':').map(p => /^\d+([.,]\d+)?$/.test(p) ? Number(p.replace(',', '.')) : Number.NaN)
+    return parts.length > 3 || parts.some(Number.isNaN) ? undefined : parts.reduce((s, p) => s * 60 + p, 0)
+}

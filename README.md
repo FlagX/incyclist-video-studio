@@ -1,23 +1,30 @@
 # Incyclist Video Studio
 
 Creates video routes for [Incyclist](https://incyclist.com) from GoPro footage and the GPX recording of a bike computer.
-For every segment you get three files: **XML + MP4 + preview image**. The user interface is available in German and English.
+For every video you get **XML (`<gpx-import>`) + MP4 + GPX + preview image**. The user interface is available in German and English.
 
 ## Using it
 
-1. **Files** – choose the GPX file (activity exported from Garmin Connect) and all videos of the ride. Split GoPro recordings
-   (`GH010042`, `GH020042`, …) are joined.
-2. **Sync** – happens automatically, by the best information there is:
+1. **Load** – choose the folder of the camera (`*.MP4`, `*.LRV`, `*.THM`; subfolders are searched as well) and the GPX file (activity exported
+   from Garmin Connect). Split GoPro recordings (`GH010042`, `GH020042`, …) are joined. LRV files are used as fast preview, THM files are ignored.
+2. **Reference point** – which picture belongs to which place? This is matched automatically by the best information there is:
    the GPS of the camera → its motion sensor → the motion in the picture (stops are matched with the speed) → its clock.
-   To check it, go to a distinctive place in the video, press *Show this picture on the map* and click that place.
-   Do this before you edit cuts by hand: cuts belong to the time of the ride, not to the video.
-3. **Track** – GPS errors, distances and elevation are cleaned up automatically. Sliders control the smoothing, a terrain model can
-   be used for the elevation. Single places can be corrected on the map or by selecting a range in the timeline.
-4. **Cuts** – stops are suggested. Time without video is left out by itself.
-5. **Segments** – every segment becomes a video, chained by *Next-Video*. A new segment is suggested wherever the camera was off while riding on.
-6. **Export** – import the resulting folder in Incyclist.
+   The buttons *Stop 1, 2, …* show whether it is right: the bike must be standing there. If not, go to a place in the video that you
+   recognise, press *Match this picture* and click the same place on the map or in the speed curve. One point is enough for all videos.
+3. **Candidates** – parts of the ride that become a video. They are suggested, or created from a recording, from start and end time, or from one
+   stop to another. Open one to refine it:
+   - **Start/end** – type, use the current picture, or drag the edges in the timeline.
+   - **Stops** – one click removes or keeps a stop: in the list, in the timeline, on the map or in the picture. The list can be filtered by video, time,
+     duration and state. If the position changes at a cut, a *cut marker* is written to the XML (automatically from 3 m on, or as you choose).
+   - **Track** – problems that were found automatically (gradient spikes, jumps in speed, too slow, GPS gaps, missing cut markers), most with a fix.
+     Mark the start and end of a climb where you see it in the video, and the profile is moved to fit. Select a range in the timeline to smooth it,
+     limit the gradient or make the speed change evenly.
+   - **Details** – title, country (detected), description, segments, preview image (384×216, from the film or imported) and *Next-Video*.
+   - **Test & export** – plays the result without the cuts, with elevation profile, gradient and speed.
 
-Keys: `Space` play, `←`/`→` 1 s (`Shift` 10 s, `Alt` 1 frame), `I`/`O` start/end of the selection, `X` cut out, `S` new segment, `Ctrl/Cmd+Z` undo.
+Import the exported folder in Incyclist.
+
+Keys: `Space` play, `←`/`→` 1 s (`Shift` 10 s, `Alt` 1 frame), `I`/`O` start/end of the selection, `X` cut out, `S` new candidate, `Ctrl/Cmd+Z` undo.
 
 The installers are not signed. macOS: after the first attempt to open the app, allow it in *System Settings → Privacy & Security*.
 Windows: *More info → Run anyway*. Linux: make the AppImage executable.
@@ -28,9 +35,10 @@ Videos never leave the computer. The map loads tiles from OpenStreetMap, and the
 
 - Export has no sound: Incyclist changes the playback speed all the time.
 - Output is H.264 with 24–30 fps, one key frame per second and no B-frames.
-- Where a part is cut out, the elevation continues at the height where the previous part ended, so that there is no wall in the profile.
-- The XML is the `<kwt>` format of Incyclist, because it contains distance, elevation, position and video frame explicitly.
-  With the `<gpx-import>` format Incyclist would calculate the distances from the GPS points again.
+- Incyclist calculates distances and speeds from the exported GPX file, so that file contains the cleaned positions, one point per second of the video,
+  and its time is the time within the video. Keep it next to the XML.
+- At a cut marker (`<cut time="…"/>`) Incyclist closes the gap in the distance. Without a marker it would show a very high speed there.
+- Stops, cuts and corrections belong to the time of the ride. After a new reference point the automatic stops are searched again, your own changes stay.
 - For HEVC videos (GoPro Hero 6 and later, depending on the resolution) a small preview copy is created first. If the `.LRV` files of the camera are next
   to the videos, they are used instead.
 

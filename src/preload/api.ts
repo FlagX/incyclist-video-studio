@@ -7,6 +7,10 @@ export interface ScanReply { recordings: Recording[], errors: { file: string, me
 /** Functions of the main process that the user interface can call */
 export interface StudioApi {
     chooseVideos(): Promise<string[]>
+    chooseVideoFolder(): Promise<string[]>
+    chooseImage(): Promise<string | undefined>
+    /** replaces folders by the videos and GPX files in them */
+    expand(paths: string[]): Promise<string[]>
     chooseGpx(): Promise<string | undefined>
     chooseFolder(): Promise<string | undefined>
     pathOf(file: File): string
@@ -15,6 +19,7 @@ export interface StudioApi {
     /** returns the file that the editor plays */
     proxy(file: string, duration: number): Promise<string>
     motion(files: string[]): Promise<MotionSignal>
+    /** of a video or an image file */
     thumbnail(file: string, time: number): Promise<string>
     terrain(points: { t: number, lat: number, lng: number }[]): Promise<TerrainSample[]>
     /** returns the path, or undefined if the user cancelled */

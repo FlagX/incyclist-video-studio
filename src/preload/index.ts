@@ -9,7 +9,7 @@ const listen = (channel: string) => (fn: (...args: any[]) => void) => {
 }
 
 const api = {
-    ...Object.fromEntries(['chooseVideos', 'chooseGpx', 'chooseFolder', 'scan', 'readText', 'proxy', 'motion', 'thumbnail', 'terrain', 'saveProject',
+    ...Object.fromEntries(['chooseVideos', 'chooseVideoFolder', 'chooseImage', 'expand', 'chooseGpx', 'chooseFolder', 'scan', 'readText', 'proxy', 'motion', 'thumbnail', 'terrain', 'saveProject',
         'openProject', 'autosave', 'loadAutosave', 'export', 'cancelExport', 'reveal'].map(name => [name, call(name)])),
     pathOf: (file: File) => webUtils.getPathForFile(file),
     onProxyProgress: listen('proxy-progress'),

@@ -1,32 +1,37 @@
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import { toGpx } from '../core/gpx'
-import { buildRoute, type Fps, type Piece, routeToTrackPoints, toRouteXml } from '../core/route'
+import { buildRoute, type Fps, type Piece, pointAtRideTime, toRouteGpx, toRouteXml } from '../core/route'
 import type { RideTrack } from '../core/track'
-import type { ExportSettings } from '../core/types'
-import { runFfmpeg } from './ffmpeg'
+import type { ExportSettings, RoutePart } from '../core/types'
+import { runDecoding, runFfmpeg } from './ffmpeg'
 import { readVideoInfo } from './media'
 
-export interface ExportSegment {
+export interface ExportItem {
     id: string
     title: string
     /** file name without extension */
     base: string
+    country: string
+    description: string
     next?: string
+    fps: Fps
     pieces: Piece[]
+    /** video or image file */
     preview: { path: string, time: number }
+    parts: RoutePart[]
 }
 
 export interface ExportJob {
     dir: string
-    fps: Fps
     settings: ExportSettings
-    segments: ExportSegment[]
+    items: ExportItem[]
     track: RideTrack
 }
 
-export interface ExportProgress { segment: number, step: 'video' | 'finish', progress: number }
-export interface ExportedRoute { title: string, xml: string, video: string, preview: string, distance: number, ascent: number, duration: number }
+export interface ExportProgress { item: number, step: 'video' | 'finish', progress: number }
+export interface ExportedRoute { id: string, title: string, xml: string, video: string, preview: string, distance: number, ascent: number, duration: number }
+
+export const exportedFiles = (base: string) => [`${base}.xml`, `${base}.gpx`, `${base}.mp4`, `${base}_preview.jpg`]
 
 const CRF = { small: 26, normal: 22, high: 18 }
 const HARDWARE: { args: (q: number) => string[] }[] = [
@@ -51,18 +56,19 @@ const chooseEncoder = async (settings: ExportSettings, signal?: AbortSignal): Pr
     return ['-c:v', 'libx264', '-preset', 'medium', '-crf', String(q)]
 }
 
+export const PREVIEW_CROP = "crop='min(iw,ih*16/9)':'min(ih,iw*9/16)'"
+
 const filters = (s: ExportSettings) => [
-    ...(s.cropTo16x9 ? ["crop='min(iw,ih*16/9)':'min(ih,iw*9/16)'"] : []),
+    ...(s.cropTo16x9 ? [PREVIEW_CROP] : []),
     `scale=-2:'min(${s.height},ih)':flags=lanczos:out_range=tv`, 'setsar=1', 'format=yuv420p'
 ]
 
-export const exportSegments = async (job: ExportJob, onProgress: (p: ExportProgress) => void, signal?: AbortSignal): Promise<ExportedRoute[]> => {
-    const { fps, settings, track } = job
-    const rate = fps.num / fps.den
+export const exportCandidates = async (job: ExportJob, onProgress: (p: ExportProgress) => void, signal?: AbortSignal): Promise<ExportedRoute[]> => {
+    const { settings, track } = job
     // find problems before the video is encoded, that can take hours
-    for (const segment of job.segments) {
-        try { buildRoute(segment.pieces, track, fps) }
-        catch (err) { throw new Error(`"${segment.title}": ${(err as Error).message}`) }
+    for (const item of job.items) {
+        try { buildRoute(item.pieces, track, item.fps) }
+        catch (err) { throw new Error(`"${item.title}": ${(err as Error).message}`) }
     }
     const encoder = await chooseEncoder(settings, signal)
     await mkdir(job.dir, { recursive: true })
@@ -71,57 +77,51 @@ export const exportSegments = async (job: ExportJob, onProgress: (p: ExportProgr
     const results: ExportedRoute[] = []
 
     try {
-        for (const [index, segment] of job.segments.entries()) {
-            const total = segment.pieces.reduce((s, p) => s + p.frames, 0)
+        for (const [index, item] of job.items.entries()) {
+            const { fps } = item, rate = fps.num / fps.den
+            const total = item.pieces.reduce((s, p) => s + p.frames, 0)
             const encoded: Piece[] = [], files: string[] = []
-            let done = 0
+            let done = 0, lostMarker = false
 
-            for (const [i, piece] of segment.pieces.entries()) {
+            for (const [i, piece] of item.pieces.entries()) {
                 const file = path.join(temp, `${index}-${i}.mp4`)
-                await runFfmpeg(['-y', '-hwaccel', 'auto', '-ss', piece.start.toFixed(4), '-i', piece.path, '-map', '0:v:0', '-an', '-dn', '-sn', '-map_metadata', '-1',
+                await runDecoding(decoder => ['-y', ...decoder, '-ss', piece.start.toFixed(4), '-i', piece.path, '-map', '0:v:0', '-an', '-dn', '-sn', '-map_metadata', '-1',
                     '-vf', [`fps=${fps.num}/${fps.den}`, ...filters(settings)].join(','), '-frames:v', String(piece.frames), ...encoder,
                     // short distance between key frames: Incyclist jumps within the video. No B-frames: the pieces are joined without gaps
                     '-g', String(Math.round(rate)), '-bf', '0', '-profile:v', 'high', '-video_track_timescale', String(fps.num), file],
-                    { signal, onProgress: s => onProgress({ segment: index, step: 'video', progress: Math.min(1, (done + s * rate) / total) }) })
+                    { signal, onProgress: s => onProgress({ item: index, step: 'video', progress: Math.min(1, (done + s * rate) / total) }) })
 
                 // the end of a file can have fewer frames than announced: what counts is what is in the video
                 const frames = (await readVideoInfo(file)).video?.frames ?? 0
-                if (!frames) continue
-                encoded.push({ ...piece, frames })
+                if (!frames) { lostMarker ||= !!piece.marker; continue }
+                encoded.push({ ...piece, frames, marker: piece.marker || lostMarker })
+                lostMarker = false
                 files.push(file)
                 done += frames
             }
-            if (!encoded.length) throw new Error(`No video for "${segment.title}"`)
+            if (!encoded.length) throw new Error(`No video for "${item.title}"`)
 
-            onProgress({ segment: index, step: 'finish', progress: 1 })
+            onProgress({ item: index, step: 'finish', progress: 1 })
             const route = buildRoute(encoded, track, fps)
             const list = path.join(temp, `${index}.txt`)
             await writeFile(list, files.map(f => `file '${path.basename(f)}'`).join('\n'))
             const joined = path.join(temp, `${index}.mp4`)
             await runFfmpeg(['-y', '-f', 'concat', '-safe', '0', '-i', list, '-map', '0:v:0', '-c', 'copy', '-video_track_timescale', String(fps.num), '-movflags', '+faststart', joined], { signal })
 
-            const preview = `${segment.base}_preview.jpg`
             const picture = path.join(temp, `${index}.jpg`)
-            await runFfmpeg(['-y', '-ss', segment.preview.time.toFixed(3), '-i', segment.preview.path, '-map', '0:v:0', '-frames:v', '1',
-                '-vf', "crop='min(iw,ih*16/9)':'min(ih,iw*9/16)',scale=768:432:out_range=pc,format=yuvj420p", '-q:v', '3', '-update', '1', picture], { signal })
+            await runFfmpeg(['-y', '-ss', item.preview.time.toFixed(3), '-i', item.preview.path, '-map', '0:v:0', '-frames:v', '1',
+                '-vf', `${PREVIEW_CROP},scale=384:216:flags=lanczos:out_range=pc,format=yuvj420p`, '-q:v', '2', '-update', '1', picture], { signal })
 
-            const target = (name: string) => path.join(job.dir, name)
-            await rename(joined, target(`${segment.base}.mp4`))
-            await rename(picture, target(preview))
-            await writeFile(target(`${segment.base}.xml`), toRouteXml({
-                route, id: segment.id, title: segment.title, base: segment.base, preview, fps, next: segment.next,
-                country: settings.country, description: settings.description
-            }))
-            if (settings.writeGpx) {
-                // in a folder of its own: Incyclist would import a GPX file next to the XML as a second route
-                await mkdir(target('gpx'), { recursive: true })
-                await writeFile(path.join(job.dir, 'gpx', `${segment.base}.gpx`), toGpx(segment.title, routeToTrackPoints(route)))
-            }
+            const [xml, gpx, video, preview] = exportedFiles(item.base).map(name => path.join(job.dir, name))
+            await rename(joined, video)
+            await rename(picture, preview)
+            await writeFile(gpx, toRouteGpx(item.title, route))
+            await writeFile(xml, toRouteXml({
+                ...item, preview: path.basename(preview),
+                parts: item.parts.map(p => ({ name: p.name, start: pointAtRideTime(route, p.t0).distance, end: pointAtRideTime(route, p.t1).distance })).filter(p => p.end > p.start)
+            }, route, fps))
             for (const f of files) await rm(f, { force: true })
-            results.push({
-                title: segment.title, xml: target(`${segment.base}.xml`), video: target(`${segment.base}.mp4`), preview: target(preview),
-                distance: route.distance, ascent: route.ascent, duration: route.duration
-            })
+            results.push({ id: item.id, title: item.title, xml, video, preview, distance: route.distance, ascent: route.ascent, duration: route.duration })
         }
         return results
     }

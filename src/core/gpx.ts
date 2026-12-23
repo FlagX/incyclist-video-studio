@@ -37,11 +37,3 @@ export const parseGpx = (xml: string): GpxTrack => {
 
 export const escapeXml = (s: string) => s
     .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
-
-export const toGpx = (name: string, points: TrackPoint[]): string => [
-    '<?xml version="1.0" encoding="UTF-8"?>',
-    '<gpx version="1.1" creator="Incyclist Video Studio" xmlns="http://www.topografix.com/GPX/1/1">',
-    `  <trk><name>${escapeXml(name)}</name><trkseg>`,
-    ...points.map(p => `    <trkpt lat="${p.lat.toFixed(7)}" lon="${p.lng.toFixed(7)}"><ele>${(p.ele ?? 0).toFixed(2)}</ele><time>${new Date(p.t * 1000).toISOString()}</time></trkpt>`),
-    '  </trkseg></trk>', '</gpx>', ''
-].join('\n')

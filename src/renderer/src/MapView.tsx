@@ -4,8 +4,8 @@ import { LocalPlane } from '../../core/geo'
 import { keptIntervals } from '../../core/suggest'
 import { nearestTime, type RideTrack } from '../../core/track'
 import type { Interval } from '../../core/types'
-import { t } from './i18n'
-import { addCorrection, currentSample, matchTime, seek, useStudio } from './store'
+import { duration, t } from './i18n'
+import { addCorrection, currentSample, matchTime, seek, toggleCut, useStudio } from './store'
 
 const line = (track: RideTrack, { t0, t1 }: Interval): L.LatLngTuple[] => {
     const res: L.LatLngTuple[] = []
@@ -14,7 +14,7 @@ const line = (track: RideTrack, { t0, t1 }: Interval): L.LatLngTuple[] => {
 }
 
 export const MapView = () => {
-    const { track, points, placements, project, time, tool, selection } = useStudio()
+    const { track, points, placements, project, time, tool, tab, activeId, selection } = useStudio()
     const box = useRef<HTMLDivElement>(null)
     const map = useRef<L.Map>(undefined)
     const layers = useRef<L.LayerGroup>(undefined)
@@ -59,10 +59,24 @@ export const MapView = () => {
         if (showRaw) L.polyline(points.map(p => [p.lat, p.lng] as L.LatLngTuple), { color: '#c0392b', weight: 1.5, opacity: 0.75, interactive: false }).addTo(group)
         add({ t0: track.t0, t1: track.t1 }, { color: '#44505c', weight: 3, opacity: 0.8 })
         for (const k of keptIntervals({ t0: track.t0, t1: track.t1 }, placements, [])) add(k, { color: '#1d7fd1', weight: 4 })
-        for (const s of project.segments.filter(s => s.enabled)) for (const k of keptIntervals(s, placements, project.cuts)) add(k, { color: '#1f9d55', weight: 5 })
-        for (const c of project.cuts.filter(c => c.enabled)) add(c, { color: '#e67e22', weight: 6 })
+        const open = tab === 'candidates' ? activeId : undefined
+        for (const c of project.candidates.filter(c => open ? c.id === open : c.enabled)) for (const k of keptIntervals(c, placements, project.cuts)) add(k, { color: '#1f9d55', weight: 5 })
         if (selection) add(selection, { color: '#f1c40f', weight: 7, opacity: 0.8 })
-    }, [track, points, placements, project.segments, project.cuts, selection, showRaw])
+        for (const c of project.cuts) {
+            const s = currentSample(track, (c.t0 + c.t1) / 2)!
+            L.circleMarker([s.lat, s.lng], { radius: 7, weight: 2, color: '#e67e22', fillColor: c.enabled ? '#e67e22' : '#14181d', fillOpacity: 1, bubblingMouseEvents: false })
+                .bindTooltip(`${duration(c.t1 - c.t0)} · ${c.enabled ? t('entfernt – Klick: behalten', 'removed – click: keep') : t('bleibt – Klick: entfernen', 'kept – click: remove')}`)
+                .on('click', () => {
+                    // while a picture is being matched, a stop is a good place for it
+                    if (useStudio.getState().tool === 'match') matchTime(nearestTime(track, s.lat, s.lng, (c.t0 + c.t1) / 2))
+                    else toggleCut(c.id)
+                }).addTo(group)
+        }
+        for (const r of project.sync.references) {
+            const s = currentSample(track, r.t)!
+            L.marker([s.lat, s.lng], { interactive: false, icon: L.divIcon({ className: 'reference', html: '📍', iconSize: [22, 22], iconAnchor: [11, 21] }) }).addTo(group)
+        }
+    }, [track, points, placements, project.candidates, project.cuts, project.sync.references, selection, showRaw, tab, activeId])
 
     useEffect(() => {
         if (!track || fitted.current === points) return
@@ -92,8 +106,8 @@ export const MapView = () => {
             {tool === 'move' && <label>{t('Wirkung', 'Range')} ±{radius} s<input type="range" min={3} max={60} value={radius} onChange={e => setRadius(Number(e.target.value))} /></label>}
         </div>}
         {tool !== 'select' && <p className="hint">
-            {tool === 'move' ? t('Gelben Punkt an die richtige Stelle ziehen', 'Drag the yellow dot to the right place') : t('Auf die Stelle klicken, die im Video zu sehen ist', 'Click the place that is visible in the video')}
-            <button onClick={() => useStudio.setState({ tool: 'select' })}>{t('Fertig', 'Done')}</button>
+            {tool === 'move' ? t('Gelben Punkt an die richtige Stelle ziehen', 'Drag the yellow dot to the right place') : t('Wo ist das Bild im Video? Hier oder in der Geschwindigkeitskurve anklicken', 'Where is the picture of the video? Click here or in the speed curve')}
+            <button onClick={() => useStudio.setState({ tool: 'select' })}>{tool === 'move' ? t('Fertig', 'Done') : t('Abbrechen', 'Cancel')}</button>
         </p>}
     </section>
 }

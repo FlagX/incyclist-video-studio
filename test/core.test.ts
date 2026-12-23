@@ -1,13 +1,15 @@
 import { describe, expect, test } from 'vitest'
 import { groupChapters, lrvNames, parseGoProName } from '../src/core/chapters'
 import { distanceBetween } from '../src/core/geo'
-import { parseGpx, toGpx } from '../src/core/gpx'
+import { parseGpx } from '../src/core/gpx'
 import { subtract } from '../src/core/intervals'
-import { buildRoute, fileBase, fileBases, nextSegmentId, outputFps, planPieces } from '../src/core/route'
-import { findJumps, keptIntervals, suggestCuts, suggestSegments } from '../src/core/suggest'
-import { autoSync, placeRecordings } from '../src/core/sync'
-import { buildTrack, nearestTime, sampleTrack } from '../src/core/track'
-import { defaultProject, type Recording, type Segment } from '../src/core/types'
+import { planCandidate, planRoute } from '../src/core/job'
+import { findProblems } from '../src/core/problems'
+import { cutTime, fileBase, fileBases, outputFps, toRouteGpx } from '../src/core/route'
+import { findJoins, keptIntervals, mergeCuts, suggestCandidates, suggestCuts } from '../src/core/suggest'
+import { autoSync, placeRecordings, withReference } from '../src/core/sync'
+import { buildTrack, gradientAt, markClimb, nearestTime, sampleTrack } from '../src/core/track'
+import { type Correction, defaultProject, readProject, type Recording } from '../src/core/types'
 // @ts-expect-error plain JavaScript, shared with the generator script
 import { gpxOf, LIGHTS, recordGps, simulate } from '../scripts/ride-model.mjs'
 
@@ -69,6 +71,55 @@ describe('track', () => {
         expect(Math.max(...[...raised.ele].map((e, i) => e - track.ele[i]))).toBeCloseTo(10, 0)
     })
 
+    test('speed changes evenly in a corrected range, nothing moves outside of it', () => {
+        const t0 = track.t0 + 200, t1 = t0 + 60
+        const even = buildTrack(points, settings.track, [{ id: '4', kind: 'speed-linear', t0, t1 }])
+        const speeds = Array.from({ length: 50 }, (_, i) => sampleTrack(even, t0 + 5 + i).speed)
+        const steps = speeds.slice(1).map((v, i) => v - speeds[i])
+        const mean = steps.reduce((s, v) => s + v, 0) / steps.length
+        expect(Math.max(...steps.map(s => Math.abs(s - mean)))).toBeLessThan(0.08)
+        for (const t of [t0 - 20, t0, t1, t1 + 100]) expect(distanceBetween(sampleTrack(track, t), sampleTrack(even, t))).toBeLessThan(0.5)
+        expect(even.stats.distance).toBeCloseTo(track.stats.distance, -1)
+    })
+
+    /** straight road with a constant speed of 5 m/s: flat, a climb of 8 % from 1000 m to 1500 m, flat */
+    const climb = (d: number) => 100 + Math.min(500, Math.max(0, d - 1000)) * 0.08
+    const hill = Array.from({ length: 501 }, (_, t) => ({ t: 1000 + t, lat: 50 + t * 5 / 111195.08, lng: 8, ele: climb(t * 5) }))
+    const bends = (corrections: Correction[]) => {
+        const tr = buildTrack(hill, { ...settings.track, eleSmoothing: 30 }, corrections)
+        const steep = Array.from({ length: 250 }, (_, i) => i * 10).filter(d => gradientAt(tr, d, 20) > 4)
+        return { tr, from: steep[0], to: steep.at(-1)!, max: Math.max(...steep.map(d => gradientAt(tr, d))) }
+    }
+
+    test('a marked start and end move the climb exactly between them', () => {
+        const plain = bends([])
+        expect(plain.from).toBeCloseTo(1000, -1.4)
+        expect(plain.to).toBeCloseTo(1500, -1.4)
+        // seen in the video: starts at 1100 m, ends at 1460 m
+        const start = { ...markClimb(plain.tr, [], 1000 + 220, 'start')!, id: 'a' } as Correction
+        const first = bends([start])
+        expect(Math.abs(first.from - 1100)).toBeLessThanOrEqual(20)
+        expect(Math.abs(first.to - 1500)).toBeLessThanOrEqual(20)
+        const end = { ...markClimb(first.tr, [start], 1000 + 292, 'end')!, id: 'b' } as Correction
+        const both = bends([start, end])
+        expect(Math.abs(both.from - 1100)).toBeLessThanOrEqual(20)
+        expect(Math.abs(both.to - 1460)).toBeLessThanOrEqual(20)
+        expect(sampleTrack(both.tr, 1400).ele - sampleTrack(both.tr, 1100).ele).toBeCloseTo(40, 0)
+        // nothing to mark on a flat road
+        expect(markClimb(plain.tr, [], 1000 + 20, 'start')).toBeUndefined()
+    })
+
+    test('gradients are limited and smoothed within a range only', () => {
+        const range = { t0: 1000 + 160, t1: 1000 + 340 }
+        const limited = bends([{ id: 'l', kind: 'ele-limit', ...range, max: 6 }])
+        expect(limited.max).toBeLessThan(6.2)
+        const smooth = bends([{ id: 's', kind: 'ele-smooth', ...range, length: 600 }])
+        expect(smooth.max).toBeLessThan(7.5)
+        for (const { tr } of [limited, smooth]) for (const t of [1000 + 100, 1000 + 400]) expect(sampleTrack(tr, t).ele).toBeCloseTo(sampleTrack(bends([]).tr, t).ele, 1)
+        // steeper on average than the limit: even gradient instead of a wall
+        expect(bends([{ id: 'l', kind: 'ele-limit', t0: 1200, t1: 1300, max: 2 }]).max).toBeLessThan(9)
+    })
+
     test('combines barometer and terrain model', () => {
         const terrain = Array.from(track.lat, (_, i) => ({ t: track.t0 + i, ele: ride.at(track.t0 + i).ele }))
         const errorOf = (tr: typeof track) => Math.max(...Array.from(tr.ele, (e, i) => Math.abs(e - ride.at(tr.t0 + i).ele)))
@@ -95,6 +146,30 @@ describe('sync', () => {
         const res = autoSync(recordings(-330_000_000, vibration), track, () => 0)
         expect(res.method).toBe('motion')
         expect(Math.abs(res.sync.clockOffset - 330_000_000)).toBeLessThan(1.5)
+    })
+
+    test('finds a clock that is wrong by an hour although the video would fit there as well', () => {
+        // a long ride: the test ride and before it 90 min on another road, with other stops
+        const before = Array.from({ length: 5400 }, (_, i) => ({ t: points[0].t - 5400 + i, lat: points[0].lat - Math.max(0, 5400 - i - (i % 700 < 40 ? i % 700 : 40)) * 6 / 111195, lng: points[0].lng, ele: 200 }))
+        const long = buildTrack([...before, ...points], settings.track)
+        const res = autoSync(recordings(3600, vibration), long, () => 7200)
+        expect(res.method).toBe('motion')
+        expect(Math.abs(res.sync.clockOffset + 3600)).toBeLessThan(1.5)
+    })
+
+    test('a reference point places its recording and the others with the same clock error', () => {
+        const recs = recordings(clock)
+        const auto = { ...autoSync(recs.map(r => ({ ...r, motion: undefined })), track, () => 7200).sync, nudge: 3 }
+        expect(Math.abs(placeRecordings(recs, auto)[0].t0 - ride.clips[0].t0)).toBeGreaterThan(30)
+        // the picture 100 s after the start of the first recording has been found on the map
+        const sync = withReference(auto, { recId: 'r0', at: 100, t: ride.clips[0].t0 + 100 })
+        placeRecordings(recs, sync).forEach((p, i) => expect(Math.abs(p.t0 - ride.clips[i].t0)).toBeLessThan(1.1))
+        // a second one for the other recording does not change the first
+        const both = withReference(sync, { recId: 'r1', at: 10, t: ride.clips[1].t0 + 15 })
+        const [a, b] = placeRecordings(recs, both)
+        expect(a.t0).toBeCloseTo(ride.clips[0].t0, 5)
+        expect(b.t0).toBeCloseTo(ride.clips[1].t0 + 5, 5)
+        expect(withReference(both, { recId: 'r1', at: 10, t: 1 }).references).toHaveLength(2)
     })
 
     test('falls back to the clock, with low confidence', () => {
@@ -132,37 +207,65 @@ describe('suggestions', () => {
         })
     })
 
-    test('starts a new segment where the camera was switched off while riding', () => {
-        const segments = suggestSegments(track, coverage, cuts, 'Test')
-        expect(segments.map(s => s.name)).toEqual(['Test 1', 'Test 2'])
-        const whole = keptIntervals({ t0: track.t0, t1: track.t1 }, coverage, cuts)
-        const jumps = findJumps(whole, track)
-        expect(jumps).toHaveLength(1)
-        expect(Math.abs(jumps[0].distance - 450)).toBeLessThan(40)
+    const placements = recordings(0).map((rec, i) => ({ rec, t0: ride.clips[i].t0, t1: ride.clips[i].t1 }))
+    const whole = { t0: track.t0, t1: track.t1 }
+
+    test('starts a new candidate where the camera was switched off while riding', () => {
+        const candidates = suggestCandidates(track, coverage, cuts, 'Test', () => 'DE')
+        expect(candidates.map(c => [c.name, c.country])).toEqual([['Test 1', 'DE'], ['Test 2', 'DE']])
+        expect(candidates.map(c => c.next)).toEqual([candidates[1].id, undefined])
     })
 
-    test('route is continuous across cuts and jumps', () => {
-        const placements = recordings(0).map((rec, i) => ({ rec, t0: ride.clips[i].t0, t1: ride.clips[i].t1 }))
-        const kept = keptIntervals({ t0: track.t0, t1: track.t1 }, coverage, cuts)
-        const fps = outputFps(59.94)
-        const pieces = planPieces(kept, placements, fps)
-        expect(pieces).toHaveLength(kept.length)
-        const route = buildRoute(pieces, track, fps)
+    test('knows which joins change the position', () => {
+        const joins = findJoins(keptIntervals(whole, coverage, cuts), track, placements, cuts, { [cuts[0].id]: false })
+        expect(joins.map(j => j.kind)).toEqual(['cut', 'cut', 'off', 'cut'])
+        expect(joins[0]).toMatchObject({ key: cuts[0].id, marker: false })
+        const off = joins[2]
+        expect(off).toMatchObject({ key: 'off:r1', marker: true })
+        expect(Math.abs(off.distance - 450)).toBeLessThan(40)
+    })
 
+    test('a new search keeps the decisions of the user', () => {
+        const old = [{ ...cuts[0], enabled: false }, { ...cuts[1], t0: cuts[1].t0 - 5, edited: true }, { id: 'm', source: 'manual' as const, enabled: true, t0: 1, t1: 2 }]
+        const merged = mergeCuts(old, suggestCuts(track, coverage, settings.stops))
+        expect(merged.map(c => [c.id === cuts[0].id, c.enabled])).toEqual([[false, true], [true, false], [false, true], [false, true]])
+        expect(merged[2]).toEqual(old[1])
+    })
+
+    test('the route closes the gap at a cut, as Incyclist does', () => {
+        const plan = planCandidate(whole, { cuts, markers: {} }, placements, track)
+        const route = planRoute(plan, track)!
+        const marked = plan.joins.filter(j => j.marker).length
+        expect(marked).toBeGreaterThanOrEqual(1)
+        expect(route.points.filter(p => p.cut)).toHaveLength(marked)
         route.points.slice(1).forEach((p, i) => {
-            const q = route.points[i]
-            expect(p.distance).toBeGreaterThan(q.distance)
-            expect(Math.abs(p.ele - q.ele) / (p.distance - q.distance)).toBeLessThan(0.25)
+            const q = route.points[i], kmh = (p.distance - q.distance) / (p.ms - q.ms) * 3600
+            expect(p.ms).toBeGreaterThan(q.ms)
+            expect(kmh).toBeGreaterThan(2)
+            expect(kmh).toBeLessThan(65)
         })
-        route.mappings.slice(1).forEach((m, i) => {
-            const q = route.mappings[i]
-            const kmh = (m.distance - q.distance) / (m.frame - q.frame) * 29.97 * 3.6
-            expect(kmh).toBeGreaterThan(4)
-            expect(kmh).toBeLessThan(60)
-        })
-        expect(route.mappings.at(-1)!.distance).toBe(route.distance)
-        expect(route.points.at(-1)!.distance).toBe(route.distance)
-        expect(route.mappings.at(-1)!.frame).toBeLessThanOrEqual(pieces.reduce((s, p) => s + p.frames, 0))
+        expect(route.points.at(-1)!.ms).toBe(Math.round(route.duration * 1000))
+        const filmed = plan.kept.reduce((s, k) => s + sampleTrack(track, k.t1).dist - sampleTrack(track, k.t0).dist, 0)
+        expect(Math.abs(route.distance / filmed - 1)).toBeLessThan(0.01)
+    })
+
+    test('finds what would look wrong, and the fixes work', () => {
+        const kept = keptIntervals(whole, coverage, [])
+        const slow = findProblems(track, kept, []).filter(p => p.kind === 'slow')
+        expect(slow).toHaveLength(LIGHTS.length)
+        const joins = findJoins(keptIntervals(whole, coverage, cuts), track, placements, cuts, {})
+        const spike = track.t0 + 300
+        // 15 m too high for a while, and a position that is 40 m ahead
+        const wrong = [{ id: 'e', kind: 'ele-shift' as const, t0: spike, t1: spike + 24, delta: 12 }, { id: 'p', kind: 'move' as const, t: track.t0 + 430, radius: 5, east: 40, north: 0 }]
+        const bad = buildTrack(points, settings.track, wrong)
+        const found = findProblems(bad, keptIntervals(whole, coverage, cuts), joins)
+        const near = (kind: string, t: number) => found.find(p => p.kind === kind && p.t0 <= t && p.t1 >= t)
+        const gradient = near('gradient', spike + 12), speed = near('speed', track.t0 + 430)
+        expect(gradient?.fix).toBeDefined()
+        expect(speed?.fix).toBeDefined()
+        const fixes = [gradient, speed].map((p, i) => ({ ...(p!.fix as { correction: Correction }).correction, id: `f${i}` }))
+        const good = findProblems(buildTrack(points, settings.track, [...wrong, ...fixes]), keptIntervals(whole, coverage, cuts), joins)
+        expect(good.filter(p => p.kind === 'gradient' || p.kind === 'speed').length).toBeLessThan(found.filter(p => p.kind === 'gradient' || p.kind === 'speed').length)
     })
 })
 
@@ -180,18 +283,37 @@ describe('files', () => {
         expect(recs.map(r => [r.name, r.duration, r.chapters.length])).toEqual([['GH010001.MP4', 20, 2], ['GH010002.MP4', 10, 1]])
     })
     test('GPX', () => {
-        expect(parseGpx(toGpx('A & B', points.slice(0, 5))).name).toBe('A & B')
+        const route = { points: points.slice(0, 5).map((p, i) => ({ ...p, ele: p.ele ?? 0, ms: i * 1000, distance: i * 5, cut: i === 3 })), distance: 20, ascent: 0, duration: 5, frames: 150 }
+        const gpx = parseGpx(toRouteGpx('A & B', route))
+        expect(gpx.name).toBe('A & B')
+        expect(gpx.points).toHaveLength(5)
         expect(() => parseGpx('<gpx><trk><trkseg><trkpt lat="1" lon="2"/><trkpt lat="1" lon="3"/></trkseg></trk></gpx>')).toThrow('timestamps')
         expect(() => parseGpx('<kml/>')).toThrow('Not a GPX')
     })
     test('names', () => {
         expect(fileBase('Köln – Straße #1')).toBe('Koeln_Strasse_1')
-        const segment = (name: string) => ({ id: name, name }) as Segment
-        expect(fileBases([segment('a'), segment('A'), segment('b')], 'DE')).toEqual(['DE_a', 'DE_A_2', 'DE_b'])
-        const list = [segment('a'), segment('b')]
-        expect(nextSegmentId(list, 0, { chain: true, loop: false })).toBe('b')
-        expect(nextSegmentId(list, 1, { chain: true, loop: false })).toBeUndefined()
-        expect(nextSegmentId(list, 1, { chain: true, loop: true })).toBe('a')
+        const named = (name: string, country = 'DE') => ({ name, country })
+        expect(fileBases([named('a'), named('A'), named('b', '')])).toEqual(['DE_a', 'DE_A_2', 'b'])
+    })
+    test('the time of a cut is read back without rounding error', () => {
+        // the same calculation as in Incyclist
+        const parse = (s: string) => { const p = s.split(':'); return Number(p[2]) + Number(p[1]) * 60 + Number(p[0]) * 3600 }
+        expect(cutTime(10_000)).toBe('0:00:10')
+        expect(cutTime(3_723_000)).toBe('1:02:03')
+        for (let ms = 1; ms < 9_000_000; ms += 1237) expect(parse(cutTime(ms))).toBe(ms / 1000)
+    })
+    test('projects of version 0.1 are still read', () => {
+        const segment = (id: string) => ({ id, name: id, t0: 1, t1: 2, previewT: 1, enabled: true })
+        const old = { version: 1, videoFiles: ['a.mp4'], sync: { clockOffset: 5, nudge: 1, adjust: {} }, track: settings.track, stops: settings.stops, corrections: [], cuts: [],
+            segments: [segment('x'), segment('y')], exportSettings: { height: 720, quality: 'high', encoder: 'software', cropTo16x9: true, chain: true, loop: true, country: 'AT', description: 'd', writeGpx: true } }
+        const project = readProject(JSON.stringify(old))!
+        expect(project.version).toBe(2)
+        expect(project.sync).toEqual({ clockOffset: 5, nudge: 1, adjust: {}, references: [] })
+        expect(project.candidates.map(c => [c.id, c.country, c.description, c.next])).toEqual([['x', 'AT', 'd', 'y'], ['y', 'AT', 'd', 'x']])
+        expect(project.exportSettings).toEqual({ height: 720, quality: 'high', encoder: 'software', cropTo16x9: true })
+        expect(project).not.toHaveProperty('segments')
+        expect(readProject(JSON.stringify(project))).toEqual(project)
+        expect(readProject('{"a":1}')).toBeUndefined()
     })
     test('intervals and frame rates', () => {
         expect(subtract([{ t0: 0, t1: 10 }], [{ t0: 2, t1: 3 }, { t0: 9, t1: 12 }])).toEqual([{ t0: 0, t1: 2 }, { t0: 3, t1: 9 }])

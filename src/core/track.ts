@@ -1,5 +1,5 @@
 import { LocalPlane } from './geo'
-import type { Correction, Interval, TrackPoint, TrackSettings } from './types'
+import type { Correction, Interval, NewCorrection, TrackPoint, TrackSettings } from './types'
 
 /** longest time without GPS point that is bridged by the filter, longer gaps become a straight line */
 const MAX_BRIDGE = 30
@@ -13,7 +13,7 @@ const MAX_OUTLIERS = 2
 const STANDSTILL = 9
 const STANDSTILL_WINDOW = 20
 /** resolution of the elevation profile, metres */
-const BIN = 5
+export const BIN = 5
 
 export interface TerrainSample { t: number, ele: number }
 
@@ -28,6 +28,8 @@ export interface RideTrack {
     dist: Float64Array
     /** m/s */
     speed: Float64Array
+    /** elevation every `BIN` metres of `dist` */
+    profile: Float64Array
     /** times without GPS data */
     gaps: Interval[]
     stats: { rawDistance: number, distance: number, rawAscent: number, ascent: number, outliers: number, hasElevation: boolean }
@@ -186,6 +188,24 @@ const correctPositions = (x: Float64Array, y: Float64Array, t0: number, correcti
                 y[i] = ya + (yb - ya) * u
             }
         }
+        else if (c.kind === 'speed-linear') {
+            const a = index(c.t0), b = index(c.t1)
+            if (b - a < 2) continue
+            const px = x.slice(a, b + 1), py = y.slice(a, b + 1), n = b - a
+            const { dist } = accumulate(px, py)
+            const near = accumulate(x.slice(Math.max(0, a - 3), b + 4), y.slice(Math.max(0, a - 3), b + 4)).speed
+            const v0 = Math.max(0.5, near[Math.min(3, a)]), v1 = Math.max(0.5, near[Math.min(3, a) + n])
+            let k = 0
+            for (let i = 1; i < n; i++) {
+                const u = i / n
+                // the range keeps its length, so the speeds at both ends are scaled to fit
+                const s = dist[n] * (v0 * u + (v1 - v0) * u * u / 2) / ((v0 + v1) / 2)
+                while (k < n - 1 && dist[k + 1] <= s) k++
+                const w = dist[k + 1] > dist[k] ? (s - dist[k]) / (dist[k + 1] - dist[k]) : 0
+                x[a + i] = px[k] + (px[k + 1] - px[k]) * w
+                y[a + i] = py[k] + (py[k + 1] - py[k]) * w
+            }
+        }
         else if (c.kind === 'move') {
             for (let i = index(c.t - c.radius); i <= index(c.t + c.radius); i++) {
                 const w = 0.5 + 0.5 * Math.cos(Math.PI * Math.min(1, Math.abs(t0 + i - c.t) / c.radius))
@@ -218,9 +238,68 @@ const buildProfile = (samples: TerrainSample[], dist: Float64Array, t0: number, 
     return smoothBins(sum, weights, sigma)
 }
 
+/**
+ * Marked starts and ends of climbs shift the profile along the road. The result tells for a distance where its elevation comes from.
+ * The shift fades out on both sides, but never reaches the next mark: a climb lies exactly between its two marks.
+ */
+const climbShift = (corrections: Correction[], dist: Float64Array, t0: number) => {
+    const total = dist[dist.length - 1]
+    const marks = corrections.flatMap(c => {
+        if (c.kind !== 'climb-start' && c.kind !== 'climb-end') return []
+        const to = lookup(dist, c.t - t0), from = lookup(dist, c.from - t0)
+        return [{ to, from, fade: Math.max(100, 3 * Math.abs(to - from)) }]
+    }).sort((a, b) => a.to - b.to)
+    const nodes = [{ to: 0, from: 0 }]
+    const add = (to: number, from: number) => { if (to > nodes.at(-1)!.to && from > nodes.at(-1)!.from) nodes.push({ to, from }) }
+    marks.forEach((m, i) => {
+        const previous = marks[i - 1], start = m.to - m.fade
+        if (start > (previous ? previous.to + previous.fade : 0)) {
+            if (previous) add(previous.to + previous.fade, previous.to + previous.fade)
+            add(start, start)
+        }
+        add(m.to, m.from)
+    })
+    const last = marks.at(-1)
+    if (last) add(last.to + last.fade, last.to + last.fade)
+    add(Math.max(total, nodes.at(-1)!.to + 1), Math.max(total, nodes.at(-1)!.from + 1))
+    return (d: number) => {
+        const i = Math.max(1, nodes.findIndex(n => n.to >= d)), a = nodes[i - 1], b = nodes[i] ?? a
+        return b.to > a.to ? a.from + (b.from - a.from) * Math.min(1, (d - a.to) / (b.to - a.to)) : d
+    }
+}
+
+/** keeps the gradient between -limit and limit (metres per bin) and the height at both ends */
+const limitGradient = (part: Float64Array, limit: number) => {
+    const n = part.length - 1, total = part[n] - part[0]
+    const steps = Array.from({ length: n }, (_, i) => part[i + 1] - part[i])
+    for (let round = 0; round < 50; round++) {
+        steps.forEach((s, i) => { steps[i] = Math.min(limit, Math.max(-limit, s)) })
+        const rest = total - steps.reduce((sum, s) => sum + s, 0)
+        if (Math.abs(rest) < 1e-3) break
+        const free = steps.filter(s => rest > 0 ? s < limit : s > -limit).length
+        // steeper than allowed even on average
+        if (!free) { steps.fill(total / n); break }
+        steps.forEach((s, i) => { if (rest > 0 ? s < limit : s > -limit) steps[i] = s + rest / free })
+    }
+    for (let i = 0; i < n - 1; i++) part[i + 1] = part[i] + steps[i]
+}
+
 const correctProfile = (profile: Float64Array, dist: Float64Array, t0: number, corrections: Correction[]) => {
+    if (corrections.some(c => c.kind === 'climb-start' || c.kind === 'climb-end')) {
+        const original = profile.slice(), source = climbShift(corrections, dist, t0)
+        for (let i = 0; i < profile.length; i++) profile[i] = lookup(original, source(i * BIN) / BIN)
+    }
     const bin = (t: number) => Math.min(profile.length - 1, Math.max(0, Math.round(lookup(dist, t - t0) / BIN)))
     for (const c of corrections) {
+        if (c.kind === 'ele-smooth' || c.kind === 'ele-limit') {
+            const a = bin(c.t0), b = bin(c.t1)
+            if (b - a < 3) continue
+            if (c.kind === 'ele-limit') { limitGradient(profile.subarray(a, b + 1), c.max / 100 * BIN); continue }
+            const smooth = smoothBins(profile, new Float64Array(profile.length).fill(1), Math.max(BIN, c.length / 3))
+            const edge = Math.max(1, Math.min((b - a) / 3, 10))
+            for (let i = a; i <= b; i++) profile[i] += (smooth[i] - profile[i]) * Math.min(1, (i - a) / edge, (b - i) / edge)
+            continue
+        }
         if (c.kind !== 'ele-linear' && c.kind !== 'ele-shift') continue
         const a = bin(c.t0), b = bin(c.t1)
         if (b - a < 2) continue
@@ -310,7 +389,7 @@ export const buildTrack = (recording: TrackPoint[], settings: TrackSettings, cor
     for (let i = 1; i < rx.length; i++) rawDistance += Math.hypot(rx[i] - rx[i - 1], ry[i] - ry[i - 1])
 
     return {
-        t0, t1: t0 + n - 1, lat, lng, ele, dist, speed, gaps,
+        t0, t1: t0 + n - 1, lat, lng, ele, dist, speed, profile, gaps,
         stats: {
             rawDistance, distance: dist[n - 1], outliers, hasElevation,
             rawAscent: ascentOf(recording.filter(p => p.ele !== undefined).map(p => p.ele!)), ascent: ascentOf(profile)
@@ -336,4 +415,41 @@ export const nearestTime = (track: RideTrack, lat: number, lng: number, near?: n
         if (score < bestScore) { bestScore = score; best = i }
     }
     return track.t0 + best
+}
+
+/** percent, measured over `length` metres around the distance */
+export const gradientAt = (track: RideTrack, dist: number, length = 30): number => {
+    const { profile } = track, end = (profile.length - 1) * BIN
+    const a = Math.max(0, Math.min(dist - length / 2, end - length)), b = Math.min(end, a + length)
+    return b > a ? (lookup(profile, b / BIN) - lookup(profile, a / BIN)) / (b - a) * 100 : 0
+}
+
+export const timeAtDistance = (track: RideTrack, dist: number): number => {
+    let low = 0, high = track.dist.length - 1
+    while (high - low > 1) {
+        const mid = (low + high) >> 1
+        if (track.dist[mid] < dist) low = mid
+        else high = mid
+    }
+    const step = track.dist[high] - track.dist[low]
+    return track.t0 + low + (step > 0 ? Math.min(1, Math.max(0, (dist - track.dist[low]) / step)) : 0)
+}
+
+/**
+ * The user sees in the video that a climb starts/ends at `t`: looks for the bend in the profile that is meant.
+ * Undefined if there is none close by.
+ */
+export const markClimb = (track: RideTrack, corrections: Correction[], t: number, edge: 'start' | 'end'): NewCorrection | undefined => {
+    const at = sampleTrack(track, t).dist, end = (track.profile.length - 1) * BIN
+    let best = { d: at, score: 0, bend: 0 }
+    for (let d = Math.max(0, at - 300); d <= Math.min(end, at + 300); d += BIN) {
+        const after = gradientAt(track, d + 40, 80), before = gradientAt(track, d - 40, 80)
+        const bend = edge === 'start' ? after - before : before - after
+        const score = bend * Math.exp(-(((d - at) / 200) ** 2))
+        if (score > best.score) best = { d, score, bend }
+    }
+    if (best.bend < 0.8) return undefined
+    // marks that exist already have shifted the profile
+    const source = climbShift(corrections, track.dist, track.t0)(best.d)
+    return { kind: edge === 'start' ? 'climb-start' : 'climb-end', t, from: timeAtDistance(track, source) }
 }

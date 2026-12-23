@@ -1,21 +1,28 @@
 import { useEffect, useMemo, useRef } from 'react'
 import { locate } from '../../core/job'
 import { keptIntervals } from '../../core/suggest'
+import { gradientAt } from '../../core/track'
 import { clock, duration, num, t } from './i18n'
-import { currentSample, fullRange, seek, useStudio } from './store'
+import { activeCandidate, currentSample, fullRange, seek, toggleCut, useStudio } from './store'
 
 const Icon = ({ d }: { d: string }) => <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden><path d={d} fill="currentColor" /></svg>
 
 export const Player = () => {
-    const { time, playing, skipCuts, placements, project, media, track } = useStudio()
+    const { time, playing, skipCuts, placements, project, media, track, tab, step, activeId, speed } = useStudio()
     const video = useRef<HTMLVideoElement>(null)
     /** the time the player has set itself: no seek needed */
     const reported = useRef(0)
 
     const location = locate(placements, time)
     const source = location && media[location.chapter.path]
-    const cut = project.cuts.find(c => c.enabled && time >= c.t0 && time < c.t1)
-    const kept = useMemo(() => keptIntervals(fullRange(), placements, skipCuts ? project.cuts : []), [placements, project.cuts, skipCuts, track])
+    const here = project.cuts.filter(c => time >= c.t0 && time < c.t1), cut = here.find(c => c.enabled) ?? here[0]
+    const testing = tab === 'candidates' && step === 'test' ? activeCandidate() : undefined
+    const skip = skipCuts || !!testing
+    const kept = useMemo(() => keptIntervals(testing ?? fullRange(), placements, skip ? project.cuts : []), [placements, project.cuts, skip, track, testing?.t0, testing?.t1])
+    const rate = testing ? speed : 1
+
+    // loading another file resets it
+    useEffect(() => { if (video.current) { video.current.defaultPlaybackRate = rate; video.current.playbackRate = rate } }, [rate, activeId])
 
     // changes of the time from outside: show that picture
     useEffect(() => {
@@ -56,17 +63,14 @@ export const Player = () => {
     }, [playing, kept])
 
     const s = currentSample(track, time)
-    const slope = track && s ? (() => {
-        const a = currentSample(track, time - 2)!, b = currentSample(track, time + 2)!
-        return b.dist - a.dist > 3 ? (b.ele - a.ele) / (b.dist - a.dist) * 100 : 0
-    })() : 0
+    const slope = track && s ? gradientAt(track, s.dist) : 0
 
     return <section className="player">
         <div className="screen">
             <video ref={video} muted playsInline preload="auto" style={{ visibility: location && source?.url ? 'visible' : 'hidden' }} />
             {!location && <p className="overlay">{placements.length ? t('Kamera war hier aus', 'Camera was off here') : t('Noch kein Video geladen', 'No video loaded yet')}</p>}
             {location && !source?.url && <p className="overlay">{source?.error ?? `${t('Vorschau-Video wird erstellt', 'Creating preview video')} … ${num((source?.progress ?? 0) * 100)} %`}</p>}
-            {cut && <span className="badge cut">{t('wird herausgeschnitten', 'will be cut out')}</span>}
+            {cut && <button className={`badge cut ${cut.enabled ? 'on' : ''}`} onClick={() => toggleCut(cut.id)}>{cut.enabled ? `✂ ${t('wird entfernt', 'will be removed')} · ${t('behalten', 'keep')}` : `${t('Stopp', 'Stop')} · ✂ ${t('entfernen', 'remove')}`}</button>}
             {s && <span className="badge values">{num(s.speed * 3.6, 1)} km/h · {num(s.ele)} m · {num(slope, 1)} %</span>}
         </div>
         <div className="controls">
@@ -75,7 +79,7 @@ export const Player = () => {
             </button>
             {[-10, -1, 1, 10].map(d => <button key={d} onClick={() => seek(time + d, true)}>{d > 0 ? '+' : '−'}{Math.abs(d)} s</button>)}
             <button title={t('Einzelbild (Alt+Pfeil)', 'Single frame (Alt+arrow)')} onClick={() => seek(time + 1 / 30, true)}>+1 {t('Bild', 'frame')}</button>
-            <label><input type="checkbox" checked={skipCuts} onChange={e => useStudio.setState({ skipCuts: e.target.checked })} />{t('Schnitte überspringen', 'Skip cuts')}</label>
+            {!testing && <label><input type="checkbox" checked={skipCuts} onChange={e => useStudio.setState({ skipCuts: e.target.checked })} />{t('Schnitte überspringen', 'Skip cuts')}</label>}
             <output>{track || placements.length ? <>{duration(time - fullRange().t0)} <small>{clock(time)}</small></> : '–:––'}</output>
         </div>
     </section>

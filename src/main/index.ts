@@ -4,8 +4,8 @@ import path from 'node:path'
 import { Readable } from 'node:stream'
 import { app, BrowserWindow, dialog, ipcMain, protocol, session, shell } from 'electron'
 import { CancelledError, runFfmpeg, setFfmpegPath } from './ffmpeg'
-import { type ExportJob, exportSegments } from './exporter'
-import { createProxy, measureMotion, scanVideos } from './media'
+import { exportCandidates, exportedFiles, type ExportJob, PREVIEW_CROP } from './exporter'
+import { createProxy, expandFolders, measureMotion, scanVideos } from './media'
 import { terrainElevations } from './terrain'
 
 const binary = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg'
@@ -51,13 +51,13 @@ const PROJECT_FILTER = { name: 'Incyclist Video Studio', extensions: ['ivsproj']
 const thumbnail = async (file: string, time: number) => {
     const chunks: Buffer[] = []
     await runFfmpeg(['-ss', Math.max(0, time).toFixed(3), '-i', file, '-map', '0:v:0', '-frames:v', '1',
-        '-vf', "crop='min(iw,ih*16/9)':'min(ih,iw*9/16)',scale=320:180,format=yuvj420p", '-c:v', 'mjpeg', '-q:v', '4', '-f', 'image2pipe', 'pipe:1'], { onData: c => chunks.push(c) })
+        '-vf', `${PREVIEW_CROP},scale=384:216,format=yuvj420p`, '-c:v', 'mjpeg', '-q:v', '4', '-f', 'image2pipe', 'pipe:1'], { onData: c => chunks.push(c) })
     return `data:image/jpeg;base64,${Buffer.concat(chunks).toString('base64')}`
 }
 
 const startExport = async (job: ExportJob) => {
     if (exporting) throw new Error('An export is already running')
-    const files = job.segments.flatMap(s => [`${s.base}.xml`, `${s.base}.mp4`])
+    const files = job.items.flatMap(i => exportedFiles(i.base))
     const present = (await Promise.all(files.map(async f => await exists(path.join(job.dir, f)) ? f : ''))).filter(Boolean)
     if (present.length) {
         const german = app.getLocale().startsWith('de')
@@ -69,7 +69,7 @@ const startExport = async (job: ExportJob) => {
         if (response !== 0) return undefined
     }
     exporting = new AbortController()
-    try { return await exportSegments(job, p => window?.webContents.send('export-progress', p), exporting.signal) }
+    try { return await exportCandidates(job, p => window?.webContents.send('export-progress', p), exporting.signal) }
     catch (err) {
         if (err instanceof CancelledError) return undefined
         throw err
@@ -79,6 +79,9 @@ const startExport = async (job: ExportJob) => {
 
 const handlers: Record<string, (...args: any[]) => unknown> = {
     chooseVideos: () => choose({ properties: ['openFile', 'multiSelections'], filters: [VIDEO_FILTER] }),
+    chooseVideoFolder: () => choose({ properties: ['openDirectory'] }),
+    chooseImage: async () => (await choose({ properties: ['openFile'], filters: [{ name: 'JPG, PNG', extensions: ['jpg', 'jpeg', 'png', 'JPG', 'JPEG', 'PNG'] }] }))[0],
+    expand: (paths: string[]) => expandFolders(paths),
     chooseGpx: async () => (await choose({ properties: ['openFile'], filters: [{ name: 'GPX', extensions: ['gpx', 'GPX'] }] }))[0],
     chooseFolder: async () => (await choose({ properties: ['openDirectory', 'createDirectory'] }))[0],
     scan: async (files: string[]) => {

@@ -1,18 +1,22 @@
+import { iso1A2Code } from '@rapideditor/country-coder'
 import { create } from 'zustand'
 import { parseGpx } from '../../core/gpx'
 import { createExportJob } from '../../core/job'
-import { newId, suggestCuts, suggestSegments } from '../../core/suggest'
-import { autoSync, type Placement, placeRecordings, type SyncMethod } from '../../core/sync'
-import { buildTrack, type RideTrack, sampleTrack, type TerrainSample } from '../../core/track'
-import { type Correction, type Cut, defaultProject, type Interval, type Project, type Recording, type Segment, type TrackPoint } from '../../core/types'
+import type { Problem } from '../../core/problems'
+import { chain, mergeCuts, newCandidate, newId, suggestCandidates, suggestCuts } from '../../core/suggest'
+import { autoSync, type Placement, placeRecordings, type SyncMethod, withReference } from '../../core/sync'
+import { buildTrack, markClimb, type RideTrack, sampleTrack, type TerrainSample } from '../../core/track'
+import { type Candidate, type Correction, type Cut, defaultProject, type Interval, type NewCorrection, type Project, readProject, type Recording, type TrackPoint } from '../../core/types'
 import type { ExportedRoute, ExportProgress } from '../../main/exporter'
 import { mediaUrl, type StudioApi } from '../../preload/api'
-import { t } from './i18n'
+import { num, t } from './i18n'
 
 declare global { interface Window { studio: StudioApi } }
 
 export type Tool = 'select' | 'move' | 'match'
-export type Tab = 'files' | 'sync' | 'track' | 'cuts' | 'segments' | 'export'
+export type Tab = 'files' | 'sync' | 'candidates'
+/** what is done with the open candidate */
+export type Step = 'range' | 'stops' | 'track' | 'meta' | 'test'
 
 interface State {
     project: Project
@@ -25,7 +29,10 @@ interface State {
     media: Record<string, { url?: string, file?: string, progress: number, error?: string }>
     track?: RideTrack
     placements: Placement[]
-    syncInfo?: { method: SyncMethod, confidence: number }
+    /** `moved`: seconds by which the first recording was shifted by the last synchronisation */
+    syncInfo?: { method: SyncMethod | 'reference', confidence: number, moved?: number }
+    /** recordings whose motion is still unknown, although the synchronisation needs it */
+    analysing: number
     time: number
     playing: boolean
     skipCuts: boolean
@@ -33,26 +40,35 @@ interface State {
     selectedId?: string
     view: Interval
     tab: Tab
+    step: Step
+    /** the candidate that is being edited */
+    activeId?: string
     tool: Tool
+    speed: number
     busy?: string
-    messages: { id: string, text: string }[]
+    messages: { id: string, text: string, good?: boolean }[]
     exportProgress?: ExportProgress & { total: number }
-    exported?: ExportedRoute[]
+    /** by id of the candidate */
+    exported: Record<string, ExportedRoute>
     undoStack: Project[]
     redoStack: Project[]
 }
 
 const initial = (): State => ({
     project: defaultProject(), recordings: [], points: [], rideName: '', media: {}, placements: [], time: 0, playing: false, skipCuts: true,
-    view: { t0: 0, t1: 1 }, tab: 'files', tool: 'select', messages: [], undoStack: [], redoStack: [], file: undefined, terrain: undefined, track: undefined,
-    syncInfo: undefined, selection: undefined, selectedId: undefined, busy: undefined, exportProgress: undefined, exported: undefined
+    view: { t0: 0, t1: 1 }, tab: 'files', step: 'range', activeId: undefined, tool: 'select', speed: 1, analysing: 0, messages: [], undoStack: [], redoStack: [], file: undefined, terrain: undefined, track: undefined,
+    syncInfo: undefined, selection: undefined, selectedId: undefined, busy: undefined, exportProgress: undefined, exported: {}
 })
 
 export const useStudio = create<State>(initial)
 const { getState: get, setState: set } = useStudio
 
 const cleanError = (err: unknown) => (err instanceof Error ? err.message : String(err)).replace(/^Error invoking remote method '[^']*': (Error: )?/, '')
-export const notify = (text: string) => set(s => ({ messages: [...s.messages.slice(-3), { id: newId(), text }] }))
+export const notify = (text: string, good = false) => {
+    const id = newId()
+    set(s => ({ messages: [...s.messages.slice(-3), { id, text, good }] }))
+    if (good) setTimeout(() => dismiss(id), 5000)
+}
 export const dismiss = (id: string) => set(s => ({ messages: s.messages.filter(m => m.id !== id) }))
 
 const guarded = async <T>(busy: string | undefined, fn: () => Promise<T>): Promise<T | undefined> => {
@@ -93,7 +109,7 @@ export const edit = (change: Partial<Project>, group?: string) => {
     const before = get().project
     const merged = group !== undefined && group === lastGroup
     lastGroup = group
-    set(s => ({ project: { ...before, ...change }, undoStack: merged ? s.undoStack : [...s.undoStack.slice(-99), before], redoStack: [], exported: undefined }))
+    set(s => ({ project: { ...before, ...change }, undoStack: merged ? s.undoStack : [...s.undoStack.slice(-99), before], redoStack: [], exported: {} }))
     refresh(before)
     clearTimeout(autosaveTimer)
     autosaveTimer = setTimeout(() => void window.studio.autosave(JSON.stringify(get().project)), 1500)
@@ -106,8 +122,9 @@ const step = (from: 'undoStack' | 'redoStack', to: 'undoStack' | 'redoStack') =>
     lastGroup = undefined
     // the list of files is not part of undo
     const next = { ...target, videoFiles: project.videoFiles, gpxFile: project.gpxFile }
-    set(s => ({ project: next, selectedId: undefined, exported: undefined, [from]: s[from].slice(0, -1), [to]: [...s[to], project] }))
+    set(s => ({ project: next, selectedId: undefined, exported: {}, [from]: s[from].slice(0, -1), [to]: [...s[to], project] }))
     refresh(project)
+    if (!next.candidates.some(c => c.id === get().activeId)) set({ activeId: undefined })
 }
 export const undo = () => step('undoStack', 'redoStack')
 export const redo = () => step('redoStack', 'undoStack')
@@ -136,43 +153,65 @@ export const setView = ({ t0, t1 }: Interval) => {
 /** seconds that local time is ahead of UTC at that date */
 const timeZone = (created: number) => -new Date(created * 1000).getTimezoneOffset() * 60
 
-let motionRun = 0
+/** new files: the synchronisation has to run again as soon as everything is known */
+let needsSync = false
 
-const prepareMedia = async (recordings: Recording[]) => {
-    const run = ++motionRun
-    for (const rec of recordings) {
-        for (const c of rec.chapters) {
-            if (get().media[c.path]?.file) continue
-            const update = (m: Partial<State['media'][string]>) => set(s => ({ media: { ...s.media, [c.path]: { ...s.media[c.path], progress: 0, ...m } } }))
-            if (c.lrv) { update({ file: c.lrv, url: mediaUrl(c.lrv), progress: 1 }); continue }
-            // H.264 can be played directly until the faster file is ready
-            update({ url: c.codec === 'avc1' ? mediaUrl(c.path) : undefined })
-            try {
-                const file = await window.studio.proxy(c.path, c.duration)
-                update({ file, url: mediaUrl(file), progress: 1 })
-            }
-            catch (err) { update({ url: c.codec === 'avc1' ? mediaUrl(c.path) : undefined, error: cleanError(err), progress: 1 }) }
-            if (run !== motionRun) return
-        }
-    }
-    const { recordings: current } = get()
-    // the motion is only needed for the synchronisation if the camera has no GPS
-    if (current.some(r => r.gpsStart !== undefined)) return
-    for (const rec of current.filter(r => !r.motion)) {
-        const motion = await window.studio.motion(rec.chapters.map(c => get().media[c.path]?.file ?? c.path)).catch(() => undefined)
-        if (run !== motionRun) return
-        if (motion) set(s => ({ recordings: s.recordings.map(r => r.id === rec.id ? { ...r, motion } : r) }))
-    }
+const usesCameraGps = () => {
+    const { recordings, track } = get()
+    return recordings.some(r => r.gpsStart !== undefined && (!track || (r.gpsStart < track.t1 && r.gpsStart + r.duration > track.t0)))
 }
 
-/** Synchronises and, for a new project, makes the first suggestions */
+let preparing: Promise<void> | undefined
+/** Creates the preview videos and measures the motion, one after the other. Files that are added meanwhile are included. */
+const prepareMedia = () => {
+    preparing ??= prepareAll().finally(() => { preparing = undefined })
+    return preparing
+}
+const prepareAll = async () => {
+    for (;;) {
+        const { recordings, media } = get()
+        const isReady = (path: string) => media[path]?.progress === 1
+        const withMotion = !usesCameraGps()
+        set({ analysing: withMotion ? recordings.filter(r => !r.motion).length : 0 })
+        const rec = recordings.find(r => r.chapters.some(c => !isReady(c.path)) || (withMotion && !r.motion))
+        if (!rec) break
+
+        const chapter = rec.chapters.find(c => !isReady(c.path))
+        if (chapter) await prepareChapter(chapter)
+        else {
+            const motion = await window.studio.motion(rec.chapters.map(c => get().media[c.path]?.file ?? c.path)).catch(() => ({ source: 'image' as const, values: [] }))
+            set(s => ({ recordings: s.recordings.map(r => r.id === rec.id ? { ...r, motion } : r) }))
+            refresh(get().project)
+        }
+    }
+    firstRun()
+}
+const prepareChapter = async (c: Recording['chapters'][number]) => {
+    const update = (m: Partial<State['media'][string]>) => set(s => ({ media: { ...s.media, [c.path]: { ...s.media[c.path], progress: 0, ...m } } }))
+    if (c.lrv) { update({ file: c.lrv, url: mediaUrl(c.lrv), progress: 1 }); return }
+    // H.264 can be played directly until the faster file is ready
+    update({ url: c.codec === 'avc1' ? mediaUrl(c.path) : undefined })
+    try {
+        const file = await window.studio.proxy(c.path, c.duration)
+        update({ file, url: mediaUrl(file), progress: 1 })
+    }
+    catch (err) { update({ url: c.codec === 'avc1' ? mediaUrl(c.path) : undefined, error: cleanError(err), progress: 1 }) }
+}
+
+/** Synchronises after files were added, unless the user has done that already, and makes suggestions for a new project */
 const firstRun = () => {
-    const { project, track, recordings } = get()
-    if (!track || !recordings.length || project.segments.length || project.cuts.length) return
-    synchronise()
-    const { syncInfo } = get()
-    if (syncInfo && syncInfo.method !== 'none') suggestAll()
-    set({ view: fullRange(), time: get().placements[0]?.t0 ?? track.t0, undoStack: [] })
+    const { project: { sync }, track, recordings, analysing } = get()
+    if (!needsSync || !track || !recordings.length) return
+    const untouched = !sync.references.length && !sync.nudge && !Object.values(sync.adjust).some(Boolean)
+    if (untouched) synchronise()
+    // as long as the motion is being measured only the clock of the camera is known: try again afterwards
+    if (analysing) return
+    needsSync = false
+    const { project, syncInfo } = get()
+    if (project.candidates.length || (untouched && syncInfo?.method === 'none')) return
+    suggestNewCuts()
+    suggestNewCandidates()
+    set({ undoStack: [] })
 }
 
 const loadVideos = async (files: string[]) => {
@@ -192,97 +231,202 @@ const loadGpx = async (file: string) => {
 }
 
 const afterLoad = async () => {
+    const withMotion = !usesCameraGps()
+    set(s => ({ analysing: withMotion ? s.recordings.filter(r => !r.motion).length : 0 }))
+    firstRun()
     set({ view: fullRange(), time: get().placements[0]?.t0 ?? fullRange().t0 })
-    const { recordings } = get()
-    const hasSignal = recordings.some(r => r.gpsStart !== undefined || r.motion)
-    if (hasSignal) firstRun()
-    await prepareMedia(recordings)
-    if (!hasSignal) firstRun()
+    await prepareMedia()
 }
 
-export const addFiles = async (files: string[]) => {
-    const gpx = files.find(f => /\.gpx$/i.test(f)), videos = files.filter(f => /\.(mp4|mov)$/i.test(f))
-    if (!gpx && !videos.length) return
+/** videos, a GPX file, or folders with them */
+export const addFiles = async (paths: string[]) => {
+    if (!paths.length) return
     const ok = await guarded(t('Dateien werden gelesen …', 'Reading files …'), async () => {
-        if (gpx) await loadGpx(gpx)
+        const files = await window.studio.expand(paths)
+        const tracks = files.filter(f => /\.gpx$/i.test(f)), videos = files.filter(f => /\.(mp4|mov)$/i.test(f))
+        if (!files.length) throw new Error(t('Hier gibt es keine Videos (MP4, MOV) und keine GPX-Datei.', 'There are no videos (MP4, MOV) and no GPX file here.'))
+        if (tracks.length === 1) await loadGpx(tracks[0])
+        else if (tracks.length) notify(t(`${tracks.length} GPX-Dateien gefunden: bitte die richtige einzeln auswählen.`, `${tracks.length} GPX files found: please choose the right one.`))
         if (videos.length) await loadVideos([...get().project.videoFiles, ...videos])
         return true
     })
-    if (ok) await afterLoad()
+    if (!ok) return
+    needsSync = true
+    await afterLoad()
 }
 
 export const removeRecording = (id: string) => {
     set(s => {
         const recordings = s.recordings.filter(r => r.id !== id)
-        return { recordings, project: { ...s.project, videoFiles: recordings.flatMap(r => r.chapters.map(c => c.path)) } }
+        return { recordings, project: { ...s.project, videoFiles: recordings.flatMap(r => r.chapters.map(c => c.path)), sync: { ...s.project.sync, references: s.project.sync.references.filter(r => r.recId !== id) } } }
     })
     refresh(get().project)
 }
 
-// ---- synchronisation and suggestions ------------------------------------------------------------------------
+// ---- synchronisation ----------------------------------------------------------------------------------------
+
+/** Changes the synchronisation: the picture in the player stays the same, and the stops belong to other pictures */
+const setSync = (sync: Project['sync'], group?: string) => {
+    const { recordings, placements, time, track, project } = get()
+    const before = placements.find(p => time >= p.t0 && time < p.t1), first = placements[0]
+    const cuts = track ? mergeCuts(project.cuts, project.cuts.length ? suggestCuts(track, placeRecordings(recordings, sync), project.stops) : []) : project.cuts
+    edit({ sync, cuts }, group)
+    const after = get().placements
+    const now = before && after.find(p => p.rec.id === before.rec.id)
+    if (now) seek(now.t0 + time - before.t0, true)
+    return first ? after.find(p => p.rec.id === first.rec.id)!.t0 - first.t0 : 0
+}
 
 export const synchronise = () => {
     const { recordings, track } = get()
     if (!track || !recordings.length) return
     const { sync, method, confidence } = autoSync(recordings, track, timeZone)
-    edit({ sync })
-    set({ syncInfo: { method, confidence } })
+    const moved = setSync(sync)
+    set({ syncInfo: { method, confidence, moved } })
 }
 
-export const suggestAll = () => { suggestNewCuts(); suggestNewSegments() }
+/** the picture that is visible now was taken at `rideTime` */
+export const matchTime = (rideTime: number) => {
+    const { placements, project, time } = get()
+    const p = placements.find(p => time >= p.t0 && time < p.t1)
+    if (!p) return
+    setSync(withReference(project.sync, { recId: p.rec.id, at: time - p.t0, t: rideTime }))
+    set({ tool: 'select', syncInfo: { method: 'reference', confidence: 1, moved: rideTime - time } })
+    notify(t(`Referenzpunkt gesetzt: Video um ${num(Math.abs(rideTime - time), 1)} s verschoben.`, `Reference point set: video shifted by ${num(Math.abs(rideTime - time), 1)} s.`), true)
+}
+export const removeReference = (recId: string) => {
+    const { sync } = get().project
+    setSync({ ...sync, references: sync.references.filter(r => r.recId !== recId) })
+    set({ syncInfo: undefined })
+}
+export const shiftVideos = (seconds: number, recId?: string) => {
+    const { sync } = get().project, round = (v: number) => Math.round(v * 10) / 10
+    setSync(recId
+        ? { ...sync, adjust: { ...sync.adjust, [recId]: round((sync.adjust[recId] ?? 0) + seconds) } }
+        : { ...sync, nudge: round(sync.nudge + seconds) }, `shift-${recId ?? 'all'}`)
+}
+
+// ---- stops, candidates, corrections -------------------------------------------------------------------------
+
+const byTime = (a: Interval, b: Interval) => a.t0 - b.t0
+const countryAt = (time: number) => {
+    const p = currentSample(get().track, time)
+    return (p && iso1A2Code([p.lng, p.lat])) ?? ''
+}
+export { countryAt }
 
 export const suggestNewCuts = () => {
     const { track, placements, project } = get()
-    if (!track) return
-    edit({ cuts: [...project.cuts.filter(c => c.source === 'manual'), ...suggestCuts(track, placements, project.stops)].sort((a, b) => a.t0 - b.t0) })
+    if (track) edit({ cuts: mergeCuts(project.cuts, suggestCuts(track, placements, project.stops)) })
 }
-
-export const suggestNewSegments = () => {
+export const suggestNewCandidates = () => {
     const { track, placements, project, rideName } = get()
-    if (track) edit({ segments: suggestSegments(track, placements, project.cuts, rideName || t('Fahrt', 'Ride')) })
+    if (!track) return
+    const found = suggestCandidates(track, placements, project.cuts, rideName || t('Fahrt', 'Ride'), countryAt)
+    if (!found.length) { notify(t('Es wurde kein zusammenhängendes Stück mit Video gefunden, das länger als 1 km ist.', 'No continuous part with video that is longer than 1 km was found.')); return }
+    edit({ candidates: found })
+    set({ activeId: undefined })
 }
 
-const byTime = (a: Interval, b: Interval) => a.t0 - b.t0
+export const openCandidate = (id: string, step: Step = 'range') => {
+    const c = get().project.candidates.find(c => c.id === id)
+    if (!c) return
+    const { time } = get()
+    set({ activeId: id, tab: 'candidates', selection: undefined, selectedId: undefined, tool: 'select', playing: false })
+    if (time < c.t0 || time > c.t1) seek(c.t0)
+    showRange(c)
+    setStep(step)
+}
+export const closeCandidate = () => { set({ activeId: undefined, selectedId: undefined, playing: false }); setView(fullRange()) }
+export const setStep = (step: Step) => {
+    set({ step, playing: false, tool: 'select' })
+    if (step === 'test') set({ skipCuts: true })
+}
+/** with some space on both sides */
+export const showRange = ({ t0, t1 }: Interval, margin = (t1 - t0) * 0.04) => setView({ t0: t0 - margin, t1: t1 + margin })
+
+export const addCandidate = (range: Interval, name?: string) => {
+    const { project, rideName } = get()
+    if (range.t1 - range.t0 < 10) { notify(t('Ein Kandidat muss mindestens 10 Sekunden lang sein.', 'A candidate must be at least 10 seconds long.')); return }
+    const c = newCandidate(range, name ?? `${rideName || t('Fahrt', 'Ride')} ${project.candidates.length + 1}`, countryAt(range.t0))
+    edit({ candidates: [...project.candidates, c].sort(byTime) })
+    openCandidate(c.id)
+}
+export const updateCandidate = (id: string, change: Partial<Candidate>, group?: string) =>
+    edit({ candidates: get().project.candidates.map(c => c.id === id ? { ...c, ...change } : c) }, group)
+/** moves the start or end, everything that depends on it stays inside */
+export const setEdge = (id: string, edge: 't0' | 't1', time: number, group?: string) => {
+    const c = get().project.candidates.find(c => c.id === id)
+    if (!c) return
+    const t0 = edge === 't0' ? Math.min(time, c.t1 - 10) : c.t0, t1 = edge === 't1' ? Math.max(time, c.t0 + 10) : c.t1
+    updateCandidate(id, {
+        t0, t1, previewT: Math.min(t1 - 1, Math.max(t0, c.previewT)),
+        parts: c.parts.map(p => ({ ...p, t0: Math.max(t0, p.t0), t1: Math.min(t1, p.t1) })).filter(p => p.t1 - p.t0 > 1)
+    }, group)
+}
+export const splitCandidate = (id: string) => {
+    const { project, time } = get()
+    const c = project.candidates.find(c => c.id === id)
+    if (!c || time < c.t0 + 10 || time > c.t1 - 10) return
+    const inside = (t0: number, t1: number) => c.parts.filter(p => p.t0 >= t0 && p.t1 <= t1)
+    const second: Candidate = { ...c, id: newId(), name: `${c.name} b`, t0: time, previewT: Math.max(c.previewT, time + 5), parts: inside(time, c.t1) }
+    const first: Candidate = { ...c, t1: time, previewT: Math.min(c.previewT, time - 5), next: second.id, parts: inside(c.t0, time) }
+    edit({ candidates: project.candidates.flatMap(x => x.id === id ? [first, second] : [x]) })
+}
+export const chainAll = () => edit({ candidates: chain(get().project.candidates) })
 
 export const addCut = ({ t0, t1 }: Interval) => {
     const cut: Cut = { id: newId(), t0, t1, source: 'manual', enabled: true }
     edit({ cuts: [...get().project.cuts, cut].sort(byTime) })
     set({ selection: undefined, selectedId: cut.id })
 }
-export const addSegment = ({ t0, t1 }: Interval) => {
-    const { project, rideName } = get()
-    const segment: Segment = { id: newId(), name: `${rideName || t('Fahrt', 'Ride')} ${project.segments.length + 1}`, t0, t1, previewT: t0 + Math.min(10, (t1 - t0) / 2), enabled: true }
-    edit({ segments: [...project.segments, segment].sort(byTime) })
-    set({ selection: undefined, selectedId: segment.id, tab: 'segments' })
-}
 export const updateCut = (id: string, change: Partial<Cut>, group?: string) =>
-    edit({ cuts: get().project.cuts.map(c => c.id === id ? { ...c, ...change } : c) }, group)
-export const updateSegment = (id: string, change: Partial<Segment>, group?: string) =>
-    edit({ segments: get().project.segments.map(s => s.id === id ? { ...s, ...change } : s) }, group)
+    edit({ cuts: get().project.cuts.map(c => c.id === id ? { ...c, ...change, edited: c.edited || change.t0 !== undefined || change.t1 !== undefined } : c) }, group)
+export const toggleCut = (id: string) => {
+    const cut = get().project.cuts.find(c => c.id === id)
+    if (cut) updateCut(id, { enabled: !cut.enabled })
+    set({ selectedId: id })
+}
+/** undefined: decided by the distance that is skipped */
+export const setMarker = (key: string, marker: boolean | undefined) => {
+    const { [key]: _, ...rest } = get().project.markers
+    edit({ markers: marker === undefined ? rest : { ...rest, [key]: marker } })
+}
 export const removeItem = (id: string) => {
-    const { cuts, segments, corrections } = get().project
+    const { cuts, candidates, corrections } = get().project
     if (cuts.some(c => c.id === id)) edit({ cuts: cuts.filter(c => c.id !== id) })
-    else if (segments.some(s => s.id === id)) edit({ segments: segments.filter(s => s.id !== id) })
+    else if (candidates.some(s => s.id === id)) edit({ candidates: candidates.filter(c => c.id !== id).map(c => c.next === id ? { ...c, next: undefined } : c) })
     else if (corrections.some(c => c.id === id)) edit({ corrections: corrections.filter(c => c.id !== id) })
-    set({ selectedId: undefined })
-}
-export const splitSegment = () => {
-    const { project, time } = get()
-    const s = project.segments.find(s => s.t0 + 5 < time && s.t1 - 5 > time)
-    if (!s) return
-    const second: Segment = { ...s, id: newId(), name: `${s.name} b`, t0: time, previewT: Math.max(s.previewT, time + 1) }
-    edit({ segments: project.segments.flatMap(x => x.id === s.id ? [{ ...s, t1: time, previewT: Math.min(s.previewT, time - 1) }, second] : [x]) })
+    set(s => ({ selectedId: undefined, activeId: s.activeId === id ? undefined : s.activeId }))
 }
 
-type NewCorrection = Correction extends infer C ? C extends Correction ? Omit<C, 'id'> : never : never
-export const addCorrection = (c: NewCorrection) =>
-    edit({ corrections: [...get().project.corrections, { ...c, id: newId() } as Correction] })
+export const addCorrection = (...list: NewCorrection[]) =>
+    edit({ corrections: [...get().project.corrections, ...list.map(c => ({ ...c, id: newId() }) as Correction)] })
 
-/** the picture that is visible now was taken at `rideTime` */
-export const matchTime = (rideTime: number) => {
-    const { project: { sync }, time } = get()
-    edit({ sync: { ...sync, nudge: Math.round((sync.nudge + rideTime - time) * 10) / 10 } })
-    set({ tool: 'select', time: rideTime, syncInfo: undefined })
+/** the climb that is visible in the video starts/ends at the current picture */
+export const markClimbHere = (edge: 'start' | 'end') => {
+    const { track, time, project: { corrections } } = get()
+    if (!track) return
+    const mark = markClimb(track, corrections, time, edge)
+    if (!mark || !('from' in mark)) { notify(t('Im Höhenprofil ist hier im Umkreis von 300 m kein passender Knick zu finden.', 'There is no matching bend in the elevation profile within 300 m.')); return }
+    const at = (time: number) => sampleTrack(track, time).dist
+    // a second mark for the same climb replaces the first
+    const others = corrections.filter(c => c.kind !== mark.kind || Math.abs(at(c.t) - at(time)) > 300)
+    edit({ corrections: [...others, { ...mark, id: newId() }] })
+    const moved = at(mark.t) - at(mark.from)
+    notify(t(`Höhenprofil um ${num(Math.abs(moved))} m nach ${moved > 0 ? 'hinten' : 'vorn'} verschoben.`, `Elevation profile moved ${moved > 0 ? 'forwards' : 'backwards'} by ${num(Math.abs(moved))} m.`), true)
+}
+
+export const fixProblems = (problems: Problem[]) => {
+    const { project } = get()
+    const corrections = [...project.corrections], cuts = [...project.cuts], markers = { ...project.markers }
+    for (const { fix } of problems) {
+        if (!fix) continue
+        if ('correction' in fix) corrections.push({ ...fix.correction, id: newId() } as Correction)
+        else if ('cut' in fix) cuts.push({ id: newId(), ...fix.cut, source: 'manual', enabled: true })
+        else markers[fix.marker] = true
+    }
+    edit({ corrections, cuts: cuts.sort(byTime), markers })
 }
 
 export const loadTerrain = async () => {
@@ -306,11 +450,9 @@ export const loadTerrain = async () => {
 // ---- project files ------------------------------------------------------------------------------------------
 
 const loadProject = async (json: string, file?: string) => {
-    const saved = JSON.parse(json) as Project
-    if (saved.version !== 1 || !Array.isArray(saved.videoFiles)) throw new Error(t('Keine gültige Projektdatei', 'Not a valid project file'))
-    const base = defaultProject()
-    const project: Project = { ...base, ...saved, exportSettings: { ...base.exportSettings, ...saved.exportSettings } }
-    motionRun++
+    const project = readProject(json)
+    if (!project) throw new Error(t('Keine gültige Projektdatei', 'Not a valid project file'))
+    needsSync = !project.candidates.length
     set({ ...initial(), project, file, busy: get().busy })
     if (project.gpxFile) await loadGpx(project.gpxFile)
     if (project.track.eleSource !== 'recorded' && get().track && await loadTerrain()) refresh()
@@ -328,16 +470,19 @@ export const saveProject = () => guarded(undefined, async () => {
     if (file) set({ file })
 })
 
-export const runExport = () => guarded(undefined, async () => {
+/** all enabled candidates, or only one */
+export const runExport = (only?: string) => guarded(undefined, async () => {
     const { project, placements, track } = get()
     if (!track) return
+    const wrong = project.candidates.find(c => (only ? c.id === only : c.enabled) && !/^([A-Z]{2})?$/.test(c.country))
+    if (wrong) throw new Error(`"${wrong.name}": ${t('Das Land muss aus zwei Buchstaben bestehen, z.B. DE', 'The country must have two letters, e.g. DE')}`)
     const dir = await window.studio.chooseFolder()
     if (!dir) return
-    const job = createExportJob(project, placements, track, dir)
-    set({ exportProgress: { segment: 0, step: 'video', progress: 0, total: job.segments.length }, exported: undefined, playing: false })
+    const job = createExportJob(project, placements, track, dir, only)
+    set({ exportProgress: { item: 0, step: 'video', progress: 0, total: job.items.length }, playing: false })
     try {
-        const exported = await window.studio.export(job)
-        set({ exported })
+        const done = await window.studio.export(job)
+        if (done) set(s => ({ exported: { ...s.exported, ...Object.fromEntries(done.map(e => [e.id, e])) } }))
     }
     finally { set({ exportProgress: undefined }) }
 })
@@ -351,3 +496,8 @@ export const listenToMain = () => {
 }
 
 export const currentSample = (track: RideTrack | undefined, time: number) => track ? sampleTrack(track, time) : undefined
+
+export const activeCandidate = () => {
+    const { project, activeId } = get()
+    return project.candidates.find(c => c.id === activeId)
+}

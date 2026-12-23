@@ -1,5 +1,5 @@
 import { LocalPlane } from './geo'
-import type { Interval, Recording, SyncState } from './types'
+import type { Interval, Recording, ReferencePoint, SyncState } from './types'
 import { type RideTrack, sampleTrack } from './track'
 
 export interface Placement extends Interval { rec: Recording }
@@ -9,12 +9,26 @@ export interface SyncResult { sync: SyncState, method: SyncMethod, /** 0..1 */ c
 
 const QUARTER = 900
 
-export const recordingStart = (rec: Recording, sync: SyncState): number =>
-    (rec.gpsStart ?? rec.created + sync.clockOffset) + sync.nudge + (sync.adjust[rec.id] ?? 0)
+const automaticStart = (rec: Recording, sync: SyncState) => rec.gpsStart ?? rec.created + sync.clockOffset
+
+/** Without a reference point of its own a recording follows the closest one that has one: the clock error is the same */
+export const recordingStart = (rec: Recording, sync: SyncState, recs: Recording[]): number => {
+    const known = sync.references.flatMap(ref => {
+        const r = recs.find(r => r.id === ref.recId)
+        return r ? [{ r, shift: ref.t - ref.at - automaticStart(r, sync) }] : []
+    }).sort((a, b) => Math.abs(a.r.created - rec.created) - Math.abs(b.r.created - rec.created))
+    const own = known.find(k => k.r.id === rec.id) ?? known[0]
+    return automaticStart(rec, sync) + (own?.shift ?? 0) + sync.nudge + (sync.adjust[rec.id] ?? 0)
+}
+
+/** The picture at `at` seconds of a recording belongs to the ride time `t` */
+export const withReference = (sync: SyncState, ref: ReferencePoint): SyncState => ({
+    ...sync, nudge: 0, adjust: { ...sync.adjust, [ref.recId]: 0 }, references: [...sync.references.filter(r => r.recId !== ref.recId), ref]
+})
 
 export const placeRecordings = (recs: Recording[], sync: SyncState): Placement[] =>
     recs.map(rec => {
-        const t0 = recordingStart(rec, sync)
+        const t0 = recordingStart(rec, sync, recs)
         return { rec, t0, t1: t0 + rec.duration }
     }).sort((a, b) => a.t0 - b.t0)
 
@@ -71,13 +85,14 @@ export const correlateMotion = (recs: Recording[], track: RideTrack, offset: num
 
     let best = { shift: 0, score: -1 }
     const scores: { shift: number, score: number }[] = []
-    for (let shift = -range; shift <= range; shift++) {
+    const step = range > 3600 ? 2 : 1
+    for (let shift = -range; shift <= range; shift += step) {
         const score = scoreAt(shift)
         scores.push({ shift, score })
         if (score > best.score) best = { shift, score }
     }
     const coarse = best.shift
-    for (let shift = coarse - 1; shift <= coarse + 1; shift += 0.1) {
+    for (let shift = coarse - step; shift <= coarse + step; shift += 0.1) {
         const score = scoreAt(shift)
         if (score > best.score) best = { shift, score }
     }
@@ -90,7 +105,7 @@ const refineByPosition = (recs: Recording[], track: RideTrack, sync: SyncState) 
     const plane = new LocalPlane(track.lat[0], track.lng[0])
     const samples = recs.flatMap(rec => {
         if (rec.gpsStart === undefined || !rec.gps) return []
-        const step = Math.max(1, Math.floor(rec.gps.length / 600)), start = recordingStart(rec, sync)
+        const step = Math.max(1, Math.floor(rec.gps.length / 600)), start = recordingStart(rec, sync, recs)
         return rec.gps.filter((_, i) => i % step === 0).map(p => ({ t: start + p.t, x: plane.x(p.lng), y: plane.y(p.lat) }))
     }).filter(p => p.t > track.t0 + 10 && p.t < track.t1 - 10)
     if (samples.length < 20) return { shift: 0, error: Number.NaN }
@@ -107,7 +122,7 @@ const refineByPosition = (recs: Recording[], track: RideTrack, sync: SyncState) 
 }
 
 export const autoSync = (recs: Recording[], track: RideTrack, timeZone: (created: number) => number): SyncResult => {
-    const sync: SyncState = { clockOffset: 0, nudge: 0, adjust: {} }
+    const sync: SyncState = { clockOffset: 0, nudge: 0, adjust: {}, references: [] }
     if (!recs.length) return { sync, method: 'none', confidence: 0 }
 
     const onRide = recs.filter(r => r.gpsStart !== undefined && r.gpsStart < track.t1 && r.gpsStart + r.duration > track.t0)
@@ -122,7 +137,11 @@ export const autoSync = (recs: Recording[], track: RideTrack, timeZone: (created
     const clock = guessClock(recs, track, timeZone)
     const known = clock.overlap > 0.5
     if (!known) clock.offset = track.t0 - recs[0].created
-    const motion = correlateMotion(recs, track, clock.offset, known ? 600 : Math.ceil(track.t1 - track.t0))
+    // the clock can be wrong by an hour (summer time) and still place the video somewhere on a long ride: search everywhere,
+    // but believe the clock if both fit about equally well
+    const near = known ? correlateMotion(recs, track, clock.offset, 600) : undefined
+    const far = near && near.confidence > 0.8 ? near : correlateMotion(recs, track, clock.offset, Math.ceil(track.t1 - track.t0))
+    const motion = near && far && near.score > far.score - 0.1 ? near : far
     if (motion && motion.confidence > 0.25) {
         sync.clockOffset = Math.round((clock.offset + motion.shift) * 10) / 10
         return { sync, method: 'motion', confidence: motion.confidence }

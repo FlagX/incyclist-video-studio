@@ -1,15 +1,18 @@
-import type { Cut, Interval, Segment, StopSettings } from './types'
-import { intersect, mergeIntervals, subtract, totalLength } from './intervals'
+import { mergeIntervals, intersect, subtract, totalLength } from './intervals'
+import type { Placement } from './sync'
 import { type RideTrack, sampleTrack } from './track'
+import type { Candidate, Cut, Interval, StopSettings } from './types'
 
 const KMH = 3.6
 /** the slow phase before and after a stop is not extended any further than this, seconds */
 const MAX_EXTEND = 20
 /** pieces between two stops shorter than this (seconds) are not worth keeping */
 const MIN_KEEP = 6
-/** larger jumps on the road (metres) end a segment: they would be visible in the video */
+/** larger jumps on the road (metres) end a candidate */
 const MAX_JUMP = 150
-const MIN_SEGMENT = 1000
+const MIN_LENGTH = 1000
+/** from this distance on Incyclist has to know about a cut, otherwise it would show a very high speed there */
+export const MARKER_DISTANCE = 3
 
 export const newId = (): string => globalThis.crypto.randomUUID()
 
@@ -30,40 +33,64 @@ export const suggestCuts = (track: RideTrack, coverage: Interval[], s: StopSetti
         i = end
     }
     return mergeIntervals(stops, MIN_KEEP)
-        .flatMap(stop => {
-            const visible = coverage.flatMap(c => intersect([stop], c))
-            return visible.length ? [{ t0: visible[0].t0, t1: visible.at(-1)!.t1 }] : []
-        })
+        .filter(stop => totalLength(intersect(mergeIntervals(coverage), stop)) >= 1)
         .map(i => ({ ...i, id: newId(), source: 'stop' as const, enabled: true }))
+}
+
+/** A new search keeps everything the user has decided */
+export const mergeCuts = (old: Cut[], found: Cut[]): Cut[] => {
+    const same = (a: Interval, b: Interval) => Math.min(a.t1, b.t1) - Math.max(a.t0, b.t0) > 0
+    const mine = old.filter(c => c.source === 'manual' || c.edited)
+    const rest = found.filter(f => !mine.some(c => c.source === 'stop' && same(c, f))).map(f => {
+        const known = old.find(c => c.source === 'stop' && same(c, f))
+        return known ? { ...f, id: known.id, enabled: known.enabled } : f
+    })
+    return [...mine, ...rest].sort((a, b) => a.t0 - b.t0)
 }
 
 /** What remains of a range: filmed and not cut */
 export const keptIntervals = (range: Interval, coverage: Interval[], cuts: Cut[]): Interval[] =>
     subtract(intersect(mergeIntervals(coverage), range), cuts.filter(c => c.enabled)).filter(i => i.t1 - i.t0 >= 1)
 
-export interface Jump { t0: number, t1: number, /** metres on the road that are skipped */ distance: number }
+/** A place at which the video continues somewhere else on the road */
+export interface Join extends Interval {
+    /** id of the cut, or of the recording that starts here */
+    key: string
+    kind: 'cut' | 'off'
+    /** metres on the road that are skipped */
+    distance: number
+    /** written to the XML as <cut> */
+    marker: boolean
+}
 
-/** Places at which the video jumps to a different position on the road */
-export const findJumps = (kept: Interval[], track: RideTrack, min = MAX_JUMP): Jump[] =>
-    kept.slice(1).map((k, i) => ({
-        t0: kept[i].t1, t1: k.t0, distance: sampleTrack(track, k.t0).dist - sampleTrack(track, kept[i].t1).dist
-    })).filter(j => j.distance > min)
+export const findJoins = (kept: Interval[], track: RideTrack, placements: Placement[], cuts: Cut[], markers: Record<string, boolean>): Join[] =>
+    kept.slice(1).map((k, i) => {
+        const t0 = kept[i].t1, t1 = k.t0
+        const cut = cuts.find(c => c.enabled && c.t0 < t1 + 0.01 && c.t1 > t0 - 0.01)
+        const key = cut?.id ?? `off:${placements.find(p => Math.abs(p.t0 - t1) < 0.01)?.rec.id ?? Math.round(t1)}`
+        const distance = sampleTrack(track, t1).dist - sampleTrack(track, t0).dist
+        return { t0, t1, key, kind: cut ? 'cut' as const : 'off' as const, distance, marker: markers[key] ?? distance >= MARKER_DISTANCE }
+    })
+
+export const newCandidate = (range: Interval, name: string, country: string): Candidate => ({
+    id: newId(), name, t0: range.t0, t1: range.t1, enabled: true, country, description: '', previewT: range.t0 + Math.min(10, (range.t1 - range.t0) / 2), parts: []
+})
+
+/** every candidate is followed by the next one */
+export const chain = (list: Candidate[]): Candidate[] => list.map((c, i) => ({ ...c, next: list[i + 1]?.id }))
 
 /** Continuous rides, split wherever the camera was off while riding on */
-export const suggestSegments = (track: RideTrack, coverage: Interval[], cuts: Cut[], name: string): Segment[] => {
+export const suggestCandidates = (track: RideTrack, coverage: Interval[], cuts: Cut[], name: string, countryAt: (t: number) => string = () => ''): Candidate[] => {
     const kept = keptIntervals({ t0: track.t0, t1: track.t1 }, coverage, cuts)
-    const jumps = new Set(findJumps(kept, track).map(j => j.t1))
     const groups: Interval[][] = []
-    for (const k of kept) {
-        if (!groups.length || jumps.has(k.t0)) groups.push([])
+    for (const [i, k] of kept.entries()) {
+        const jump = i ? sampleTrack(track, k.t0).dist - sampleTrack(track, kept[i - 1].t1).dist : Infinity
+        if (jump > MAX_JUMP) groups.push([])
         groups.at(-1)!.push(k)
     }
     const length = (g: Interval[]) => g.reduce((sum, i) => sum + sampleTrack(track, i.t1).dist - sampleTrack(track, i.t0).dist, 0)
-    return groups.filter(g => length(g) >= MIN_SEGMENT).map((g, i, all) => ({
-        id: newId(),
-        name: all.length > 1 ? `${name} ${i + 1}` : name,
-        t0: g[0].t0, t1: g.at(-1)!.t1,
-        previewT: g[0].t0 + Math.min(10, totalLength(g) / 2),
-        enabled: true
-    }))
+    return chain(groups.filter(g => length(g) >= MIN_LENGTH).map((g, i, all) => ({
+        ...newCandidate({ t0: g[0].t0, t1: g.at(-1)!.t1 }, all.length > 1 ? `${name} ${i + 1}` : name, countryAt(g[0].t0)),
+        previewT: g[0].t0 + Math.min(10, totalLength(g) / 2)
+    })))
 }

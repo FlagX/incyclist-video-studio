@@ -1,25 +1,22 @@
-import { type ReactNode, useEffect, useMemo, useState } from 'react'
+import { useState } from 'react'
 import { locate } from '../../core/job'
-import { totalLength } from '../../core/intervals'
-import { findJumps, keptIntervals } from '../../core/suggest'
-import { recordingStart } from '../../core/sync'
-import type { ElevationSource, ExportSettings, Segment } from '../../core/types'
+import { gradientAt } from '../../core/track'
+import type { Candidate, Interval } from '../../core/types'
+import { CandidateEditor, exportButtons, ExportSettingsForm } from './CandidateEditor'
 import { clock, duration, km, num, t } from './i18n'
 import {
-    addFiles, currentSample, edit, endGroup, loadTerrain, notify, removeItem, removeRecording, runExport, seek, setView, suggestNewCuts, suggestNewSegments,
-    synchronise, updateCut, updateSegment, useStudio
+    addCandidate, addFiles, chainAll, currentSample, fullRange, openCandidate, removeItem, removeRecording, removeReference, seek, shiftVideos, showRange, suggestNewCandidates, synchronise, updateCandidate, useStudio
 } from './store'
+import { Info, TimeInput, usePlan, useThumbnail } from './widgets'
 
-const Slider = ({ label, value, min, max, step = 1, unit, onChange }: { label: string, value: number, min: number, max: number, step?: number, unit: string, onChange: (v: number) => void }) =>
-    <label className="slider"><span>{label}<b>{num(value, step < 1 ? 1 : 0)} {unit}</b></span>
-        <input type="range" {...{ value, min, max, step }} onChange={e => onChange(Number(e.target.value))} onPointerUp={endGroup} /></label>
-
-const Info = ({ children, kind = 'info' }: { children: ReactNode, kind?: 'info' | 'warn' | 'good' }) => <p className={`info ${kind}`}>{children}</p>
+const sum = (list: number[]) => list.reduce((s, v) => s + v, 0)
 
 export const FilesPanel = () => {
-    const { recordings, media, track, rideName, project } = useStudio()
+    const { recordings, media, track, rideName, analysing } = useStudio()
     const videos = async () => addFiles(await window.studio.chooseVideos())
+    const folder = async () => addFiles(await window.studio.chooseVideoFolder())
     const gpx = async () => { const f = await window.studio.chooseGpx(); if (f) await addFiles([f]) }
+    const ready = track && recordings.length > 0
     return <>
         <h2>{t('GPS-Aufzeichnung', 'GPS recording')}</h2>
         {track
@@ -28,205 +25,151 @@ export const FilesPanel = () => {
         <button className={track ? '' : 'primary'} onClick={gpx}>{track ? t('Andere GPX-Datei …', 'Other GPX file …') : t('GPX-Datei wählen …', 'Choose GPX file …')}</button>
 
         <h2>{t('Videos', 'Videos')}</h2>
-        {recordings.map(r => {
-            const progress = r.chapters.reduce((s, c) => s + (media[c.path]?.progress ?? 0), 0) / r.chapters.length
+        {recordings.map((r, i) => {
+            const progress = sum(r.chapters.map(c => media[c.path]?.progress ?? 0)) / r.chapters.length
             const c = r.chapters[0]
             return <div className="card" key={r.id}>
-                <strong>{r.name}</strong><button className="close" title={t('Entfernen', 'Remove')} onClick={() => removeRecording(r.id)}>×</button>
+                <strong>#{i + 1} {r.name}</strong><button className="close" title={t('Entfernen', 'Remove')} onClick={() => removeRecording(r.id)}>×</button>
                 <small>{duration(r.duration)} · {c.width}×{c.height} · {num(c.fps)} fps{r.chapters.length > 1 && ` · ${r.chapters.length} ${t('Dateien', 'files')}`}</small>
-                <small>{r.gpsStart !== undefined ? t('GPS der Kamera gefunden', 'Camera GPS found') : t('ohne GPS', 'no GPS')}{r.motion?.source === 'accelerometer' && ` · ${t('Bewegungssensor', 'motion sensor')}`}</small>
+                <small>{r.gpsStart !== undefined ? t('GPS der Kamera gefunden', 'Camera GPS found') : t('ohne GPS', 'no GPS')}{r.motion?.source === 'accelerometer' && ` · ${t('Bewegungssensor', 'motion sensor')}`}{c.lrv && ' · LRV'}</small>
                 {progress < 1 && <progress value={progress} title={t('Vorschau-Video wird erstellt', 'Creating preview video')} />}
             </div>
         })}
-        {!recordings.length && <p className="muted">{t('Alle Dateien der Fahrt auf einmal wählen. Geteilte GoPro-Aufnahmen (GH01…, GH02…) werden automatisch zusammengesetzt.', 'Choose all files of the ride at once. Split GoPro recordings (GH01…, GH02…) are joined automatically.')}</p>}
-        <button className={recordings.length ? '' : 'primary'} onClick={videos}>{recordings.length ? t('Weitere Videos …', 'More videos …') : t('Videos wählen …', 'Choose videos …')}</button>
-        {!project.gpxFile && !recordings.length && <p className="muted">{t('Dateien können auch in das Fenster gezogen werden.', 'You can also drop files onto the window.')}</p>}
+        {!recordings.length && <p className="muted">{t('Am einfachsten den Ordner der Kamera wählen (z.B. DCIM/100GOPRO). Geteilte Aufnahmen (GH01…, GH02…) werden zusammengesetzt, LRV-Dateien als schnelle Vorschau benutzt.', 'The easiest way is to choose the folder of the camera (e.g. DCIM/100GOPRO). Split recordings (GH01…, GH02…) are joined, LRV files are used as fast preview.')}</p>}
+        <div className="row wrap">
+            <button className={recordings.length ? '' : 'primary'} onClick={folder}>{t('Ordner wählen …', 'Choose folder …')}</button>
+            <button onClick={videos}>{t('Einzelne Videos …', 'Single videos …')}</button>
+        </div>
+        {!ready && <p className="muted gap">{t('Dateien und Ordner können auch in das Fenster gezogen werden.', 'You can also drop files and folders onto the window.')}</p>}
+        {ready && <button className="primary next" onClick={() => useStudio.setState({ tab: 'sync' })}>{t('Weiter: Referenzpunkt', 'Next: reference point')} →</button>}
+        {analysing > 0 && <p className="muted gap">{t('Die Vorschau wird im Hintergrund erstellt, du kannst schon weitermachen.', 'The preview is created in the background, you can go on already.')}</p>}
     </>
 }
 
 export const SyncPanel = () => {
-    const { recordings, project: { sync }, syncInfo, track, time, media, tool } = useStudio()
-    const waiting = recordings.some(r => r.gpsStart === undefined && !r.motion) && !recordings.some(r => r.gpsStart !== undefined)
-    if (!track || !recordings.length) return <Info>{t('Zuerst GPX und Videos laden.', 'Load GPX and videos first.')}</Info>
-    const shift = (d: number) => edit({ sync: { ...sync, nudge: Math.round((sync.nudge + d) * 10) / 10 } }, 'nudge')
-    const adjust = (id: string, d: number) => edit({ sync: { ...sync, adjust: { ...sync.adjust, [id]: Math.round(((sync.adjust[id] ?? 0) + d) * 10) / 10 } } }, `adjust-${id}`)
-    const outside = recordings.filter(r => { const s = recordingStart(r, sync); return s + r.duration < track.t0 || s > track.t1 })
+    const { recordings, project: { sync, cuts }, syncInfo, track, time, media, tool, placements, analysing } = useStudio()
+    if (!track || !recordings.length) return <Info>{t('Zuerst GPX und Videos einlesen.', 'Load GPX and videos first.')}</Info>
+    const outside = placements.filter(p => p.t1 < track.t0 || p.t0 > track.t1)
+    const here = locate(placements, time), matching = tool === 'match'
+    const chapters = recordings.flatMap(r => r.chapters)
+    const progress = (sum(chapters.map(c => media[c.path]?.progress ?? 0)) + sum(recordings.map(r => r.motion ? 1 : 0))) / (chapters.length + recordings.length)
+    const stops = cuts.filter(c => c.source === 'stop' && locate(placements, (c.t0 + c.t1) / 2)).slice(0, 8)
+    const moved = syncInfo?.moved ?? 0
+    const good = syncInfo && syncInfo.confidence >= 0.5
     return <>
-        <h2>{t('Video und GPS abgleichen', 'Align video and GPS')}</h2>
-        {syncInfo && <Info kind={syncInfo.confidence >= 0.5 ? 'good' : 'warn'}>{{
-            gps: t('Über das GPS der Kamera synchronisiert.', 'Synchronised by the GPS of the camera.'),
-            motion: t('Über Stopps und Bewegung im Video synchronisiert.', 'Synchronised by stops and motion in the video.'),
-            clock: t('Nur nach der Uhr der Kamera synchronisiert.', 'Synchronised by the camera clock only.'),
-            none: t('Automatisch war keine Zuordnung möglich.', 'Could not be matched automatically.')
-        }[syncInfo.method]} {syncInfo.confidence < 0.5 && t('Bitte prüfen und unten anpassen.', 'Please check and adjust below.')}</Info>}
-        {waiting && <Info>{t('Die Bewegung im Video wird noch analysiert …', 'Still analysing the motion in the video …')} {num(recordings.flatMap(r => r.chapters).reduce((s, c, _, a) => s + (media[c.path]?.progress ?? 0) / a.length, 0) * 100)} %</Info>}
-        {outside.length > 0 && <Info kind="warn">{t('Außerhalb der Fahrt', 'Outside of the ride')}: {outside.map(r => r.name).join(', ')}</Info>}
-        <button onClick={synchronise}>{t('Automatisch synchronisieren', 'Synchronise automatically')}</button>
+        <h2>{t('Welches Bild gehört zu welcher Stelle?', 'Which picture belongs to which place?')}</h2>
+        {analysing > 0
+            ? <Info>{t('Automatischer Abgleich: Die Bewegung im Video wird noch gemessen. Das Ergebnis kommt von selbst.', 'Automatic matching: the motion in the video is still being measured. The result will appear by itself.')}<progress value={progress} /></Info>
+            : syncInfo && <Info kind={good ? 'good' : 'warn'}><strong>{{
+                reference: t('Referenzpunkt gesetzt', 'Reference point set'),
+                gps: t('Automatisch über das GPS der Kamera abgeglichen', 'Matched automatically by the GPS of the camera'),
+                motion: t('Automatisch über Stopps und Bewegung abgeglichen', 'Matched automatically by stops and motion'),
+                clock: t('Nur nach der Uhr der Kamera abgeglichen', 'Matched by the camera clock only'),
+                none: t('Automatisch war keine Zuordnung möglich', 'Could not be matched automatically')
+            }[syncInfo.method]}</strong><br />{Math.abs(moved) < 0.05 ? t('Die Lage hat sich dabei nicht geändert.', 'This did not change the position.') : t(`Video um ${num(Math.abs(moved), 1)} s verschoben.`, `Video shifted by ${num(Math.abs(moved), 1)} s.`)} {!good && t('Bitte einen Referenzpunkt setzen.', 'Please set a reference point.')}</Info>}
+        {outside.length > 0 && <Info kind="warn">{t('Liegt außerhalb der GPS-Aufzeichnung', 'Is outside of the GPS recording')}: {outside.map(p => p.rec.name).join(', ')}</Info>}
 
-        <h3>{t('Genau prüfen', 'Check precisely')}</h3>
-        <p className="muted">{t('Im Video an eine markante Stelle gehen (Kreuzung, Brücke, Anhalten) und die Stelle auf der Karte anklicken.', 'Go to a distinctive place in the video (junction, bridge, a stop) and click that place on the map.')}</p>
-        <button className={tool === 'match' ? 'active' : 'primary'} disabled={!locate(useStudio.getState().placements, time)} onClick={() => useStudio.setState({ tool: tool === 'match' ? 'select' : 'match', playing: false })}>
-            {t('Dieses Bild auf der Karte zeigen', 'Show this picture on the map')}</button>
+        <h3>{t('Stimmt es? Hier muss das Rad im Video stehen:', 'Is it right? The bike must be standing in the video here:')}</h3>
+        {stops.length
+            ? <div className="row wrap">{stops.map((c, i) => <button key={c.id} onClick={() => { seek((c.t0 + c.t1) / 2, true); showRange(c, 60) }}>▶ {t('Stopp', 'Stop')} {i + 1}</button>)}</div>
+            : <p className="muted">{t('Im gefilmten Teil gibt es keinen Stopp.', 'There is no stop in the filmed part.')}</p>}
 
-        <h3>{t('Alle Videos verschieben', 'Shift all videos')}</h3>
-        <div className="row">{[-10, -1, -0.1, 0.1, 1, 10].map(d => <button key={d} onClick={() => shift(d)}>{d > 0 ? '+' : '−'}{num(Math.abs(d), Math.abs(d) < 1 ? 1 : 0)}</button>)}<span>s</span></div>
-
-        <h3>{t('Einzelne Videos', 'Single videos')}</h3>
-        {recordings.map(r => <div className="card" key={r.id}>
-            <strong>{r.name}</strong><small>{clock(recordingStart(r, sync))} · {num(sync.adjust[r.id] ?? 0, 1)} s</small>
-            <div className="row">{[-1, -0.1, 0.1, 1].map(d => <button key={d} onClick={() => adjust(r.id, d)}>{d > 0 ? '+' : '−'}{num(Math.abs(d), Math.abs(d) < 1 ? 1 : 0)}</button>)}
-                <button onClick={() => seek(recordingStart(r, sync), true)}>{t('Zum Anfang', 'Go to start')}</button></div>
-        </div>)}
-    </>
-}
-
-export const TrackPanel = () => {
-    const { track, project, tool, terrain } = useStudio()
-    if (!track) return <Info>{t('Zuerst eine GPX-Datei laden.', 'Load a GPX file first.')}</Info>
-    const { stats } = track, s = project.track
-    const set = (change: Partial<typeof s>, group?: string) => edit({ track: { ...s, ...change } }, group)
-    const source = async (eleSource: ElevationSource) => {
-        if (eleSource !== 'recorded' && !terrain && !await loadTerrain()) return
-        set({ eleSource })
-    }
-    const names = { move: t('Position verschoben', 'Position moved'), straight: t('GPS begradigt', 'GPS straightened'), 'ele-linear': t('Höhe linear', 'Linear elevation'), 'ele-shift': t('Höhe geändert', 'Elevation changed') }
-    return <>
-        <h2>{t('Strecke bereinigen', 'Clean up the track')}</h2>
-        <table><thead><tr><th /><th>{t('Aufzeichnung', 'Recording')}</th><th>{t('Bereinigt', 'Cleaned')}</th></tr></thead><tbody>
-            <tr><td>{t('Distanz', 'Distance')}</td><td>{km(stats.rawDistance)}</td><td>{km(stats.distance)}</td></tr>
-            <tr><td>{t('Anstieg', 'Ascent')}</td><td>{num(stats.rawAscent)} m</td><td>{num(stats.ascent)} m</td></tr>
-            <tr><td>{t('GPS-Ausreißer', 'GPS outliers')}</td><td>{stats.outliers}</td><td>0</td></tr>
-        </tbody></table>
-        <Slider label={t('GPS-Glättung', 'GPS smoothing')} value={s.gpsNoise} min={1} max={15} unit="m" onChange={gpsNoise => set({ gpsNoise }, 'gps')} />
-        <Slider label={t('Höhen-Glättung', 'Elevation smoothing')} value={s.eleSmoothing} min={20} max={400} step={10} unit="m" onChange={eleSmoothing => set({ eleSmoothing }, 'ele')} />
-        <h3>{t('Höhe', 'Elevation')}</h3>
-        {([['recorded', t('Aus der Aufzeichnung', 'From the recording')], ['combined', t('Aufzeichnung + Geländemodell', 'Recording + terrain model')], ['terrain', t('Nur Geländemodell', 'Terrain model only')]] as const).map(([id, label]) =>
-            <label key={id} className="radio"><input type="radio" name="ele" disabled={id === 'combined' && !stats.hasElevation} checked={s.eleSource === id} onChange={() => source(id)} />{label}</label>)}
-        <p className="muted">{t('Für das Geländemodell werden Höhenkacheln der Umgebung aus dem Internet geladen (AWS Terrain Tiles).', 'The terrain model loads elevation tiles of the area from the internet (AWS Terrain Tiles).')}</p>
-        <h3>{t('Korrekturen', 'Corrections')}</h3>
-        <button className={tool === 'move' ? 'active' : ''} onClick={() => useStudio.setState({ tool: tool === 'move' ? 'select' : 'move', playing: false })}>{t('Position auf der Karte verschieben', 'Move position on the map')}</button>
-        <p className="muted">{t('Weitere Korrekturen: Bereich in der Zeitleiste auswählen.', 'More corrections: select a range in the timeline.')}</p>
-        {project.corrections.map(c => {
-            const at = 't' in c ? c.t : c.t0
-            return <div className="item" key={c.id}><button className="link" onClick={() => seek(at, true)}>{names[c.kind]}<small>{clock(at)}{c.kind === 'ele-shift' && ` · ${c.delta > 0 ? '+' : ''}${c.delta} m`}</small></button><button className="close" onClick={() => removeItem(c.id)}>×</button></div>
+        <h3>{t('Referenzpunkt setzen', 'Set a reference point')}</h3>
+        <ol className="steps">
+            <li className={matching ? 'done' : ''}>{t('Im Video zu einer Stelle gehen, die du genau wiedererkennst: Kreuzung, Brücke, Anhalten oder Losfahren.', 'Go to a place in the video that you recognise exactly: a junction, a bridge, stopping or starting.')}</li>
+            <li className={matching ? 'done' : ''}><button className={matching ? 'active' : 'primary'} disabled={!here} onClick={() => useStudio.setState({ tool: matching ? 'select' : 'match', playing: false })}>{matching ? t('Abbrechen', 'Cancel') : t('Dieses Bild zuordnen', 'Match this picture')}</button>
+                {!here && <small>{t('Hier gibt es kein Video.', 'There is no video here.')}</small>}</li>
+            <li className={matching ? 'current' : ''}>{t('Die gleiche Stelle auf der Karte anklicken, oder unten in der Geschwindigkeitskurve (z.B. wo sie auf 0 fällt).', 'Click the same place on the map, or in the speed curve below (e.g. where it drops to 0).')}</li>
+        </ol>
+        {sync.references.map(ref => {
+            const p = placements.find(p => p.rec.id === ref.recId)
+            return p && <div className="item" key={ref.recId}><button className="link" onClick={() => seek(p.t0 + ref.at, true)}>📍 {p.rec.name}<small>{t('Video', 'Video')} {duration(ref.at)} = {clock(ref.t)} · {km(currentSample(track, ref.t)!.dist)}</small></button>
+                <button className="close" title={t('Entfernen', 'Remove')} onClick={() => removeReference(ref.recId)}>×</button></div>
         })}
+        <p className="muted">{t('Ein Punkt genügt für alle Videos. Passt danach ein einzelnes Video nicht, dort einen weiteren setzen.', 'One point is enough for all videos. If a single video does not fit afterwards, set another one there.')}</p>
+
+        <details><summary>{t('Fein verschieben', 'Fine adjustment')}</summary>
+            <small>{t('Alle Videos (Sekunden)', 'All videos (seconds)')}</small>
+            <div className="row">{[-10, -1, -0.1, 0.1, 1, 10].map(d => <button key={d} onClick={() => shiftVideos(d)}>{d > 0 ? '+' : '−'}{num(Math.abs(d), Math.abs(d) < 1 ? 1 : 0)}</button>)}</div>
+            {placements.length > 1 && placements.map(({ rec, t0 }) => <div key={rec.id}><small>{rec.name} · {clock(t0)}</small>
+                <div className="row">{[-1, -0.1, 0.1, 1].map(d => <button key={d} onClick={() => shiftVideos(d, rec.id)}>{d > 0 ? '+' : '−'}{num(Math.abs(d), Math.abs(d) < 1 ? 1 : 0)}</button>)}<button onClick={() => seek(t0, true)}>{t('Zum Anfang', 'Go to start')}</button></div></div>)}
+        </details>
+        <button disabled={analysing > 0} onClick={synchronise}>{sync.references.length ? t('Referenzpunkte verwerfen, automatisch abgleichen', 'Discard reference points, match automatically') : t('Automatisch abgleichen', 'Match automatically')}</button>
+        <button className="primary next" onClick={() => useStudio.setState({ tab: 'candidates' })}>{t('Weiter: Kandidaten', 'Next: candidates')} →</button>
     </>
 }
 
-export const CutsPanel = () => {
-    const { track, project, selectedId } = useStudio()
-    if (!track) return <Info>{t('Zuerst GPX und Videos laden.', 'Load GPX and videos first.')}</Info>
-    const { stops, cuts } = project
-    const set = (change: Partial<typeof stops>) => edit({ stops: { ...stops, ...change } }, 'stops')
-    const active = cuts.filter(c => c.enabled)
-    return <>
-        <h2>{t('Schnitte', 'Cuts')}</h2>
-        <p className="muted">{t('Pausen, in denen die Kamera aus war, fallen automatisch weg. Stopps an Ampeln werden hier vorgeschlagen.', 'Breaks with the camera switched off are left out automatically. Stops at traffic lights are suggested here.')}</p>
-        <p><strong>{active.length}</strong> {t('Schnitte entfernen', 'cuts remove')} <strong>{duration(totalLength(active))}</strong></p>
-        <div className="list">{cuts.map(c => <div className={`item ${c.id === selectedId ? 'selected' : ''}`} key={c.id}>
-            <input type="checkbox" checked={c.enabled} aria-label={t('Schnitt anwenden', 'Apply cut')} onChange={e => updateCut(c.id, { enabled: e.target.checked })} />
-            <button className="link" onClick={() => { useStudio.setState({ selectedId: c.id }); seek(c.t0 - 2); setView({ t0: c.t0 - 60, t1: c.t1 + 60 }) }}>
-                {c.source === 'stop' ? t('Stopp', 'Stop') : t('Manuell', 'Manual')} {km(currentSample(track, c.t0)!.dist)}<small>{clock(c.t0)} · {duration(c.t1 - c.t0)}</small></button>
-            <button className="close" onClick={() => removeItem(c.id)}>×</button>
-        </div>)}</div>
-        <h3>{t('Vorschläge', 'Suggestions')}</h3>
-        <Slider label={t('Stillstand unter', 'Standing below')} value={stops.stopSpeed} min={1} max={8} step={0.5} unit="km/h" onChange={stopSpeed => set({ stopSpeed, slowSpeed: Math.max(stops.slowSpeed, stopSpeed) })} />
-        <Slider label={t('Schnitt erweitern bis', 'Extend the cut up to')} value={stops.slowSpeed} min={3} max={20} step={0.5} unit="km/h" onChange={slowSpeed => set({ slowSpeed: Math.max(slowSpeed, stops.stopSpeed) })} />
-        <Slider label={t('Mindestdauer', 'Minimum duration')} value={stops.minDuration} min={1} max={30} unit="s" onChange={minDuration => set({ minDuration })} />
-        <button onClick={suggestNewCuts}>{t('Stopps neu suchen', 'Search stops again')}</button>
-    </>
-}
+type Basis = 'time' | 'recording' | 'stops'
 
-const useSegmentInfo = (s: Segment) => {
-    const { track, placements, project: { cuts } } = useStudio()
-    return useMemo(() => {
-        if (!track) return undefined
-        const kept = keptIntervals(s, placements, cuts)
-        return {
-            kept, duration: totalLength(kept), jumps: findJumps(kept, track, 50),
-            distance: kept.reduce((sum, k) => sum + currentSample(track, k.t1)!.dist - currentSample(track, k.t0)!.dist, 0)
-        }
-    }, [track, placements, cuts, s.t0, s.t1])
-}
-
-const SegmentCard = ({ segment: s, last }: { segment: Segment, last: boolean }) => {
-    const { placements, selectedId, time, project: { exportSettings } } = useStudio()
-    const info = useSegmentInfo(s)
-    const [picture, setPicture] = useState<string>()
-    const at = locate(placements, s.previewT)
-
-    useEffect(() => {
-        if (!at) { setPicture(undefined); return }
-        let active = true
-        const timer = setTimeout(() => window.studio.thumbnail(at.chapter.path, at.time).then(p => { if (active) setPicture(p) }, () => { if (active) setPicture(undefined) }), 300)
-        return () => { active = false; clearTimeout(timer) }
-    }, [at?.chapter.path, at?.time])
-
-    const inside = time >= s.t0 && time <= s.t1 && locate(placements, time)
-    return <div className={`card segment ${s.id === selectedId ? 'selected' : ''} ${s.enabled ? '' : 'disabled'}`}>
-        <div className="row"><input type="checkbox" checked={s.enabled} aria-label={t('Exportieren', 'Export')} onChange={e => updateSegment(s.id, { enabled: e.target.checked })} />
-            <input className="name" value={s.name} aria-label={t('Name', 'Name')} onChange={e => updateSegment(s.id, { name: e.target.value }, `name-${s.id}`)} onBlur={endGroup} />
-            <button className="close static" title={t('Löschen', 'Delete')} onClick={() => removeItem(s.id)}>×</button></div>
-        {picture ? <img src={picture} alt={t('Vorschaubild', 'Preview')} onClick={() => seek(s.previewT, true)} /> : <div className="noimage">{t('Kein Vorschaubild', 'No preview image')}</div>}
-        {info && <small>{km(info.distance)} · {duration(info.duration)} · {info.kept.length === 2 ? t('1 Schnitt', '1 cut') : `${Math.max(0, info.kept.length - 1)} ${t('Schnitte', 'cuts')}`}</small>}
-        {info && !info.kept.length && <Info kind="warn">{t('Hier gibt es kein Video.', 'There is no video here.')}</Info>}
-        {info?.jumps.map(j => <Info key={j.t0} kind="warn">{t('Sprung um', 'Jump of')} {num(j.distance)} m <button className="link inline" onClick={() => { seek(j.t0 - 3, true) }}>{clock(j.t0)}</button></Info>)}
-        <div className="row wrap">
-            <button disabled={!inside} onClick={() => updateSegment(s.id, { t0: Math.min(time, s.t1 - 5) })}>{t('Start hier', 'Start here')}</button>
-            <button disabled={!inside} onClick={() => updateSegment(s.id, { t1: Math.max(time, s.t0 + 5) })}>{t('Ende hier', 'End here')}</button>
-            <button disabled={!inside} onClick={() => updateSegment(s.id, { previewT: time })}>{t('Bild als Vorschau', 'Use picture as preview')}</button>
-            <button onClick={() => { useStudio.setState({ selectedId: s.id }); setView(s); seek(s.t0) }}>{t('Zeigen', 'Show')}</button>
-        </div>
-        {exportSettings.chain && !last && s.enabled && <small className="chain">↓ {t('danach Next-Video', 'followed by next video')}</small>}
+/** a new candidate from start and end time, from a recording, or from one stop to another */
+const NewCandidate = () => {
+    const { track, placements, selection, time, project: { cuts } } = useStudio()
+    const [basis, setBasis] = useState<Basis>('recording')
+    const [manual, setManual] = useState<Partial<Interval>>({})
+    const [rec, setRec] = useState(''), [from, setFrom] = useState(''), [to, setTo] = useState('')
+    const full = fullRange()
+    const stops = cuts.filter(c => c.source === 'stop')
+    const range = ((): Interval | undefined => {
+        if (basis === 'time') return selection ?? { t0: manual.t0 ?? full.t0, t1: manual.t1 ?? full.t1 }
+        if (basis === 'recording') { const p = placements.find(p => p.rec.id === rec) ?? placements[0]; return p && { t0: Math.max(p.t0, full.t0), t1: Math.min(p.t1, full.t1) } }
+        return { t0: stops.find(c => c.id === from)?.t1 ?? full.t0, t1: stops.find(c => c.id === to)?.t0 ?? full.t1 }
+    })()
+    const set = (change: Partial<Interval>) => {
+        const next = { t0: range!.t0, t1: range!.t1, ...change }
+        useStudio.setState({ selection: undefined }); setManual(next)
+    }
+    const valid = range && range.t1 - range.t0 >= 10
+    const stopLabel = (c: Interval) => `${km(currentSample(track, c.t0)!.dist)} · ${duration(c.t0 - full.t0)} (${duration(c.t1 - c.t0)})`
+    return <div className="card form">
+        <strong>{t('Neuer Kandidat aus …', 'New candidate from …')}</strong>
+        <div className="choice">{([['recording', t('Aufnahme', 'Recording')], ['time', t('Start + Ende', 'Start + end')], ['stops', t('Stopps', 'Stops')]] as const).map(([id, label]) =>
+            <button key={id} className={basis === id ? 'active' : ''} onClick={() => setBasis(id)}>{label}</button>)}</div>
+        {basis === 'recording' && <select aria-label={t('Aufnahme', 'Recording')} value={rec || placements[0]?.rec.id} onChange={e => setRec(e.target.value)}>{placements.map((p, i) => <option key={p.rec.id} value={p.rec.id}>#{i + 1} {p.rec.name} · {duration(p.rec.duration)}</option>)}</select>}
+        {basis === 'time' && range && <>
+            <label className="field">{t('Start', 'Start')}<span className="row"><TimeInput label={t('Start', 'Start')} value={range.t0} onChange={t0 => set({ t0 })} /><button onClick={() => set({ t0: time })}>{t('Aktuelles Bild', 'Current picture')}</button></span></label>
+            <label className="field">{t('Ende', 'End')}<span className="row"><TimeInput label={t('Ende', 'End')} value={range.t1} onChange={t1 => set({ t1 })} /><button onClick={() => set({ t1: time })}>{t('Aktuelles Bild', 'Current picture')}</button></span></label>
+            <small>{t('Oder unten in der Zeitleiste einen Bereich aufziehen.', 'Or drag a range in the timeline below.')}</small>
+        </>}
+        {basis === 'stops' && <>
+            <label className="field">{t('Von', 'From')}<select value={from} onChange={e => setFrom(e.target.value)}><option value="">{t('Anfang der Fahrt', 'Start of the ride')}</option>{stops.map(c => <option key={c.id} value={c.id}>{stopLabel(c)}</option>)}</select></label>
+            <label className="field">{t('Bis', 'To')}<select value={to} onChange={e => setTo(e.target.value)}><option value="">{t('Ende der Fahrt', 'End of the ride')}</option>{stops.map(c => <option key={c.id} value={c.id}>{stopLabel(c)}</option>)}</select></label>
+        </>}
+        <div className="row"><button className="primary" disabled={!valid} onClick={() => addCandidate(range!)}>{t('Kandidat anlegen', 'Create candidate')}</button>
+            {range && valid && <small>{duration(range.t1 - range.t0)} · {km((currentSample(track, range.t1)?.dist ?? 0) - (currentSample(track, range.t0)?.dist ?? 0))}</small>}</div>
     </div>
 }
 
-export const SegmentsPanel = () => {
-    const { track, project: { segments, exportSettings } } = useStudio()
-    if (!track) return <Info>{t('Zuerst GPX und Videos laden.', 'Load GPX and videos first.')}</Info>
-    const last = segments.findLast(s => s.enabled)?.id
-    const settings = (change: Partial<ExportSettings>) => edit({ exportSettings: { ...exportSettings, ...change } })
-    return <>
-        <h2>{t('Abschnitte', 'Segments')}</h2>
-        <p className="muted">{t('Jeder Abschnitt wird ein eigenes Video. Neue Abschnitte: Bereich in der Zeitleiste auswählen.', 'Every segment becomes a video of its own. New segments: select a range in the timeline.')}</p>
-        {segments.map(s => <SegmentCard key={s.id} segment={s} last={s.id === last} />)}
-        <button onClick={suggestNewSegments}>{segments.length ? t('Neu vorschlagen (ersetzt alle)', 'Suggest again (replaces all)') : t('Abschnitte vorschlagen', 'Suggest segments')}</button>
-        <h3>Next-Video</h3>
-        <label className="radio"><input type="checkbox" checked={exportSettings.chain} onChange={e => settings({ chain: e.target.checked })} />{t('Abschnitte verketten', 'Chain the segments')}</label>
-        <label className="radio"><input type="checkbox" disabled={!exportSettings.chain} checked={exportSettings.loop} onChange={e => settings({ loop: e.target.checked })} />{t('Nach dem letzten wieder von vorn', 'Start again after the last one')}</label>
-    </>
+const CandidateCard = ({ candidate: c }: { candidate: Candidate }) => {
+    const { track, exported, project: { candidates } } = useStudio()
+    const plan = usePlan(c), picture = useThumbnail(c)
+    const next = candidates.find(o => o.id === c.next)
+    const steepest = track && plan?.route ? Math.max(...plan.route.points.map(p => gradientAt(track, currentSample(track, p.t)!.dist))) : 0
+    return <div className={`card candidate ${c.enabled ? '' : 'disabled'}`}>
+        <input type="checkbox" checked={c.enabled} aria-label={t('Exportieren', 'Export')} title={t('Beim Export dabei', 'Included in the export')} onChange={e => updateCandidate(c.id, { enabled: e.target.checked })} />
+        <button className="open" onClick={() => openCandidate(c.id)}>
+            {picture ? <img src={picture} alt="" /> : <span className="noimage" />}
+            <span><strong>{c.name}</strong>
+                {plan?.route ? <small>{km(plan.route.distance)} · {duration(plan.route.duration)} · {num(plan.route.ascent)} {t('hm', 'm up')} · max {num(steepest)}{'\u00a0'}%</small> : <small className="warn">{t('Kein Video', 'No video')}</small>}
+                <small>{plan && plan.problems.length > 0 && <b className="warn">{plan.problems.length} {plan.problems.length === 1 ? t('Auffälligkeit', 'finding') : t('Auffälligkeiten', 'findings')} </b>}{exported[c.id] && <b className="ok">✓ {t('exportiert', 'exported')} </b>}{next && `→ ${next.name}`}</small></span>
+        </button>
+        <button className="close static" title={t('Löschen', 'Delete')} onClick={() => removeItem(c.id)}>×</button>
+    </div>
 }
 
-export const ExportPanel = () => {
-    const { project, exportProgress: p, exported, track, placements } = useStudio()
-    const s = project.exportSettings, segments = project.segments.filter(s => s.enabled)
-    const set = (change: Partial<ExportSettings>, group?: string) => edit({ exportSettings: { ...s, ...change } }, group)
-    const source = placements[0]?.rec.chapters[0]
-    const wide = source && Math.abs(source.width / source.height - 16 / 9) > 0.02
-    const start = () => /^([A-Z]{2})?$/.test(s.country) ? runExport() : notify(t('Das Land muss aus zwei Buchstaben bestehen, z.B. DE', 'The country must have two letters, e.g. DE'))
+export const CandidatesPanel = () => {
+    const { track, placements, activeId, project: { candidates } } = useStudio()
+    if (!track || !placements.length) return <Info>{t('Zuerst GPX und Videos einlesen.', 'Load GPX and videos first.')}</Info>
+    const active = candidates.find(c => c.id === activeId)
+    if (active) return <CandidateEditor key={active.id} candidate={active} />
     return <>
-        <h2>Export</h2>
-        <fieldset disabled={!!p}>
-            <label className="field">{t('Auflösung', 'Resolution')}<select value={s.height} onChange={e => set({ height: Number(e.target.value) as ExportSettings['height'] })}>
-                {[720, 1080, 1440, 2160].map(h => <option key={h} value={h}>{h === 2160 ? '4K (2160p)' : `${h}p`}</option>)}</select></label>
-            <label className="field">{t('Qualität', 'Quality')}<select value={s.quality} onChange={e => set({ quality: e.target.value as ExportSettings['quality'] })}>
-                <option value="small">{t('Kleine Datei', 'Small file')}</option><option value="normal">Normal</option><option value="high">{t('Hoch', 'High')}</option></select></label>
-            <label className="field">{t('Berechnung', 'Encoding')}<select value={s.encoder} onChange={e => set({ encoder: e.target.value as ExportSettings['encoder'] })}>
-                <option value="software">{t('Software (beste Qualität)', 'Software (best quality)')}</option><option value="hardware">{t('Grafikkarte (schneller)', 'Graphics card (faster)')}</option></select></label>
-            {wide && <label className="radio"><input type="checkbox" checked={s.cropTo16x9} onChange={e => set({ cropTo16x9: e.target.checked })} />{t('Auf 16:9 zuschneiden', 'Crop to 16:9')}</label>}
-            <label className="field">{t('Land', 'Country')}<input value={s.country} maxLength={2} placeholder="DE" onChange={e => set({ country: e.target.value.toUpperCase() }, 'country')} /></label>
-            <label className="field column">{t('Beschreibung', 'Description')}<textarea rows={3} value={s.description} onChange={e => set({ description: e.target.value }, 'description')} /></label>
-            <label className="radio"><input type="checkbox" checked={s.writeGpx} onChange={e => set({ writeGpx: e.target.checked })} />{t('Zusätzlich bereinigte GPX-Datei', 'Also write the cleaned GPX file')}</label>
-        </fieldset>
-        {p
-            ? <><progress value={(p.segment + p.progress) / p.total} /><p>{t('Abschnitt', 'Segment')} {p.segment + 1}/{p.total} · {p.step === 'video' ? `${num(p.progress * 100)} %` : t('wird fertiggestellt', 'finishing')}</p>
-                <button onClick={() => window.studio.cancelExport()}>{t('Abbrechen', 'Cancel')}</button></>
-            : <button className="primary" disabled={!segments.length || !track} onClick={start}>{segments.length === 1 ? t('1 Abschnitt exportieren …', 'Export 1 segment …') : t(`${segments.length} Abschnitte exportieren …`, `Export ${segments.length} segments …`)}</button>}
-        {!segments.length && <p className="muted">{t('Es ist noch kein Abschnitt ausgewählt.', 'No segment has been selected yet.')}</p>}
-        {exported && <>
-            <Info kind="good">{t('Fertig! In Incyclist den Ordner importieren.', 'Done! Import the folder in Incyclist.')}</Info>
-            {exported.map(e => <div className="card" key={e.xml}><strong>{e.title}</strong><small>{km(e.distance)} · {num(e.ascent)} {t('hm', 'm up')} · {duration(e.duration)}</small>
-                <button onClick={() => window.studio.reveal(e.xml)}>{t('Im Ordner zeigen', 'Show in folder')}</button></div>)}
-        </>}
+        <h2>{t('Kandidaten', 'Candidates')}</h2>
+        <p className="muted">{t('Ein Kandidat ist ein Stück der Fahrt, das ein eigenes Video wird. Anklicken zum Bearbeiten: Start/Ende, Stopps, Strecke, Angaben, Test.', 'A candidate is a part of the ride that becomes a video. Click it to edit: start/end, stops, track, details, test.')}</p>
+        {candidates.map(c => <CandidateCard key={c.id} candidate={c} />)}
+        <NewCandidate />
+        <div className="row wrap">
+            <button onClick={suggestNewCandidates}>{candidates.length ? t('Neu vorschlagen (ersetzt alle)', 'Suggest again (replaces all)') : t('Automatisch vorschlagen', 'Suggest automatically')}</button>
+            {candidates.length > 1 && <button onClick={chainAll}>{t('Alle als Next-Video verketten', 'Chain all as Next-Video')}</button>}
+        </div>
+        {candidates.length > 0 && <><h2>Export</h2><ExportSettingsForm />{exportButtons()}</>}
     </>
 }

@@ -45,6 +45,14 @@ export interface Recording {
     motion?: MotionSignal
 }
 
+/** "This picture was taken there", set by the user. Counts more than any automatic synchronisation. */
+export interface ReferencePoint {
+    recId: string
+    /** seconds within the recording */
+    at: number
+    t: number
+}
+
 export interface SyncState {
     /** added to `Recording.created` for recordings without GPS clock */
     clockOffset: number
@@ -52,6 +60,8 @@ export interface SyncState {
     nudge: number
     /** manual correction of single recordings, by id */
     adjust: Record<string, number>
+    /** at most one per recording */
+    references: ReferencePoint[]
 }
 
 export interface Interval { t0: number, t1: number }
@@ -60,15 +70,30 @@ export interface Cut extends Interval {
     id: string
     source: 'stop' | 'manual'
     enabled: boolean
+    /** start or end was changed by hand: a new search must not overwrite it */
+    edited?: boolean
 }
 
-export interface Segment extends Interval {
-    /** used as Incyclist route id, must stay the same when a segment is exported again */
+/** A part of a route that can be selected in Incyclist */
+export interface RoutePart extends Interval { id: string, name: string }
+
+/** A part of the ride that becomes a video */
+export interface Candidate extends Interval {
+    /** used as Incyclist route id, must stay the same when it is exported again */
     id: string
     name: string
-    /** ride time of the frame used as preview image */
-    previewT: number
+    /** included in the export */
     enabled: boolean
+    /** two letters */
+    country: string
+    description: string
+    /** ride time of the frame used as preview image ... */
+    previewT: number
+    /** ... unless there is an image file */
+    previewImage?: string
+    /** id of the candidate that follows as Next-Video */
+    next?: string
+    parts: RoutePart[]
 }
 
 export type Correction =
@@ -76,10 +101,21 @@ export type Correction =
     | { id: string, kind: 'move', t: number, radius: number, east: number, north: number }
     /** replaces the positions in the range by a straight line */
     | { id: string, kind: 'straight', t0: number, t1: number }
+    /** moves the points along the road until the speed changes evenly from the start to the end */
+    | { id: string, kind: 'speed-linear', t0: number, t1: number }
+    /** a climb starts/ends at `t`, but the recording has that at `from` */
+    | { id: string, kind: 'climb-start' | 'climb-end', t: number, from: number }
     /** constant gradient in the range (tunnel, bridge) */
     | { id: string, kind: 'ele-linear', t0: number, t1: number }
     /** raises/lowers the middle of the range by `delta` metres */
     | { id: string, kind: 'ele-shift', t0: number, t1: number, delta: number }
+    /** smooths over `length` metres */
+    | { id: string, kind: 'ele-smooth', t0: number, t1: number, length: number }
+    /** no gradient above `max` percent, start and end keep their height */
+    | { id: string, kind: 'ele-limit', t0: number, t1: number, max: number }
+
+type WithoutId<C> = C extends Correction ? Omit<C, 'id'> : never
+export type NewCorrection = WithoutId<Correction>
 
 export type ElevationSource = 'recorded' | 'combined' | 'terrain'
 
@@ -105,15 +141,10 @@ export interface ExportSettings {
     quality: 'small' | 'normal' | 'high'
     encoder: 'software' | 'hardware'
     cropTo16x9: boolean
-    chain: boolean
-    loop: boolean
-    country: string
-    description: string
-    writeGpx: boolean
 }
 
 export interface Project {
-    version: 1
+    version: 2
     videoFiles: string[]
     gpxFile?: string
     sync: SyncState
@@ -121,21 +152,36 @@ export interface Project {
     stops: StopSettings
     corrections: Correction[]
     cuts: Cut[]
-    segments: Segment[]
+    /** Whether a cut is written to the XML, by `Join.key`. Without entry it depends on the distance that is skipped. */
+    markers: Record<string, boolean>
+    candidates: Candidate[]
     exportSettings: ExportSettings
 }
 
 export const defaultProject = (): Project => ({
-    version: 1,
+    version: 2,
     videoFiles: [],
-    sync: { clockOffset: 0, nudge: 0, adjust: {} },
+    sync: { clockOffset: 0, nudge: 0, adjust: {}, references: [] },
     track: { gpsNoise: 3, eleSmoothing: 80, eleSource: 'recorded' },
     stops: { stopSpeed: 3, slowSpeed: 9, minDuration: 3 },
     corrections: [],
     cuts: [],
-    segments: [],
-    exportSettings: {
-        height: 1080, quality: 'normal', encoder: 'software', cropTo16x9: true,
-        chain: true, loop: false, country: '', description: '', writeGpx: false
-    }
+    markers: {},
+    candidates: [],
+    exportSettings: { height: 1080, quality: 'normal', encoder: 'software', cropTo16x9: true }
 })
+
+/** Reads a project file, also those of version 0.1 */
+export const readProject = (json: string): Project | undefined => {
+    const saved = JSON.parse(json)
+    if (![1, 2].includes(saved?.version) || !Array.isArray(saved.videoFiles)) return undefined
+    const base = defaultProject()
+    const { height, quality, encoder, cropTo16x9, chain, loop, country = '', description = '' } = { ...base.exportSettings, ...saved.exportSettings }
+    const project: Project = { ...base, ...saved, version: 2, sync: { ...base.sync, ...saved.sync }, exportSettings: { height, quality, encoder, cropTo16x9 } }
+    if (saved.version === 1) {
+        const old: (Interval & { id: string, name: string, previewT: number, enabled: boolean })[] = saved.segments ?? []
+        project.candidates = old.map((s, i) => ({ ...s, country, description, parts: [], next: chain ? old[i + 1]?.id ?? (loop && i ? old[0].id : undefined) : undefined }))
+        delete (project as { segments?: unknown }).segments
+    }
+    return project
+}

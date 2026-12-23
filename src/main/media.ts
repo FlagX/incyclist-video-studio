@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto'
-import { type FileHandle, mkdir, open, rename, rm, stat } from 'node:fs/promises'
+import { type FileHandle, mkdir, open, readdir, rename, rm, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { groupChapters, lrvNames, type ScannedFile } from '../core/chapters'
 import { parseTelemetry } from '../core/gpmf'
 import { type ByteSource, type Mp4Info, readMp4 } from '../core/mp4'
 import type { MotionSignal, Recording, TrackPoint } from '../core/types'
-import { runFfmpeg } from './ffmpeg'
+import { runDecoding, runFfmpeg } from './ffmpeg'
 
 const withFile = async <T>(file: string, fn: (src: ByteSource) => Promise<T>): Promise<T> => {
     const handle: FileHandle = await open(file, 'r')
@@ -76,6 +76,19 @@ const readTelemetry = async (rec: Recording): Promise<void> => {
     }
 }
 
+const USABLE = /\.(mp4|mov|gpx)$/i
+
+/** Replaces folders by the videos and GPX files in them, e.g. the memory card of the camera. LRV files are found by the name of their video. */
+export const expandFolders = async (paths: string[], depth = 3): Promise<string[]> => {
+    const lists = await Promise.all(paths.map(async p => {
+        if (!(await stat(p)).isDirectory()) return USABLE.test(p) ? [p] : []
+        const names = (await readdir(p)).filter(n => !n.startsWith('.')).sort()
+        // something that cannot be read must not prevent the others
+        return depth > 0 ? (await Promise.all(names.map(n => expandFolders([path.join(p, n)], depth - 1).catch(() => [])))).flat() : []
+    }))
+    return lists.flat()
+}
+
 export interface ScanResult { recordings: Recording[], errors: { file: string, message: string }[] }
 
 export const scanVideos = async (files: string[]): Promise<ScanResult> => {
@@ -99,23 +112,28 @@ export const scanVideos = async (files: string[]): Promise<ScanResult> => {
 
 const exists = async (file: string) => { try { return (await stat(file)).size > 0 } catch { return false } }
 
+const running = new Map<string, Promise<string>>()
+
 /** Small H.264 copy with many key frames, so that the editor can seek quickly */
 export const createProxy = async (file: string, duration: number, dir: string, onProgress?: (p: number) => void, signal?: AbortSignal): Promise<string> => {
     const { size, mtimeMs } = await stat(file)
     const target = path.join(dir, createHash('sha1').update(`${file}|${size}|${mtimeMs}`).digest('hex') + '.mp4')
+    // two processes must not write the same file
+    const job = running.get(target) ?? encodeProxy(file, duration, target, dir, onProgress, signal).finally(() => running.delete(target))
+    running.set(target, job)
+    return job
+}
+
+const encodeProxy = async (file: string, duration: number, target: string, dir: string, onProgress?: (p: number) => void, signal?: AbortSignal): Promise<string> => {
     if (await exists(target)) return target
 
     await mkdir(dir, { recursive: true })
     const temp = target.replace(/\.mp4$/, '.part.mp4')
-    const encode = (hw: string[]) => runFfmpeg(['-y', ...hw, '-i', file, '-map', '0:v:0', '-an', '-dn', '-sn', '-map_metadata', '-1',
+    const encode = () => runDecoding(decoder => ['-y', ...decoder, '-i', file, '-map', '0:v:0', '-an', '-dn', '-sn', '-map_metadata', '-1',
         '-vf', 'scale=-2:min(540\\,ih):flags=fast_bilinear,format=yuv420p', '-r', '30', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '27', '-g', '15', '-movflags', '+faststart', temp],
         { signal, onProgress: s => onProgress?.(Math.min(1, s / duration)) })
     try {
-        try { await encode(['-hwaccel', 'auto']) }
-        catch (err) {
-            if (signal?.aborted) throw err
-            await encode([])
-        }
+        await encode()
         await rename(temp, target)
     }
     finally { await rm(temp, { force: true }) }
