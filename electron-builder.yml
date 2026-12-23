@@ -1,0 +1,21 @@
+appId: com.incyclist.videostudio
+productName: Incyclist Video Studio
+artifactName: Incyclist-Video-Studio-${version}-${os}-${arch}.${ext}
+directories: { output: dist, buildResources: build }
+files: [out/**, package.json]
+extraResources:
+  - { from: 'vendor/ffmpeg/${os}-${arch}', to: ffmpeg }
+electronLanguages: [de, en, en-US, en-GB]
+npmRebuild: false
+mac:
+  category: public.app-category.video
+  # no Apple certificate: ad-hoc signature, see README
+  identity: '-'
+  hardenedRuntime: false
+  target: [dmg]
+win:
+  target: [nsis]
+nsis: { oneClick: false, allowToChangeInstallationDirectory: true, artifactName: 'Incyclist-Video-Studio-${version}-win-${arch}-setup.${ext}' }
+linux:
+  category: AudioVideo
+  target: [AppImage]
