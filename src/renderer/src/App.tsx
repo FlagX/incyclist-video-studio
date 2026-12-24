@@ -5,7 +5,7 @@ import { MapView } from './MapView'
 import { CandidatesPanel, FilesPanel, SyncPanel } from './Panels'
 import { Player } from './Player'
 import { ProfileView } from './ProfileView'
-import { addCandidate, addCut, addFiles, dismiss, listenToMain, openProject, redo, removeItem, restoreAutosave, saveProject, seek, type Tab, undo, useStudio } from './store'
+import { addCandidate, addCut, addFiles, dismiss, listenToMain, loadPresets, openProject, openTab, redo, removeItem, restoreAutosave, saveProject, seek, type Tab, undo, useStudio } from './store'
 import { Timeline } from './Timeline'
 
 const PANELS: Record<Tab, () => React.ReactNode> = { files: FilesPanel, sync: SyncPanel, candidates: CandidatesPanel }
@@ -13,7 +13,7 @@ const PANELS: Record<Tab, () => React.ReactNode> = { files: FilesPanel, sync: Sy
 const onKey = (e: KeyboardEvent) => {
     const target = e.target as HTMLElement
     const typing = target.matches('input:not([type=checkbox]):not([type=radio]):not([type=range]), textarea, select')
-    const { time, playing, selection, selectedId } = useStudio.getState()
+    const { time, playing, selection, selectedId, tab, activeId } = useStudio.getState()
     const ctrl = e.ctrlKey || e.metaKey, key = e.key.toLowerCase()
     if (ctrl && key === 's') { e.preventDefault(); void saveProject(); return }
     if (typing) return
@@ -26,7 +26,7 @@ const onKey = (e: KeyboardEvent) => {
             i: () => useStudio.setState({ selection: { t0: time, t1: Math.max(time + 1, selection?.t1 ?? 0) } }),
             o: () => useStudio.setState({ selection: { t0: Math.min(time - 1, selection?.t0 ?? time - 1), t1: time } }),
             x: () => selection && addCut(selection),
-            s: () => { if (selection) { addCandidate(selection); useStudio.setState({ selection: undefined }) } },
+            s: () => { if (selection && !(tab === 'candidates' && activeId)) { addCandidate(selection); useStudio.setState({ selection: undefined }) } },
             delete: () => selectedId && removeItem(selectedId),
             backspace: () => selectedId && removeItem(selectedId),
             escape: () => useStudio.setState({ selection: undefined, selectedId: undefined, tool: 'select' })
@@ -43,6 +43,7 @@ export const App = () => {
     useEffect(() => {
         const off = listenToMain()
         window.addEventListener('keydown', onKey)
+        void loadPresets()
         void window.studio.loadAutosave().then(json => {
             try { if (json && (JSON.parse(json) as Project).videoFiles.length) setAutosave(json) }
             catch { /* damaged: ignore */ }
@@ -71,7 +72,7 @@ export const App = () => {
         <Player />
         <MapView />
         <aside>
-            <nav>{tabs.map(([id, label], i) => <button key={id} className={tab === id ? 'active' : ''} onClick={() => useStudio.setState({ tab: id, tool: 'select', playing: false })}><b>{i + 1}</b> {label}</button>)}</nav>
+            <nav>{tabs.map(([id, label], i) => <button key={id} className={tab === id ? 'active' : ''} onClick={() => openTab(id)}><b>{i + 1}</b> {label}</button>)}</nav>
             <div className="panel" key={tab}>
                 {empty && autosave && tab === 'files' && <p className="info good">{t('Es gibt ein nicht abgeschlossenes Projekt.', 'There is an unfinished project.')} <button onClick={() => { void restoreAutosave(autosave); setAutosave(undefined) }}>{t('Fortsetzen', 'Continue')}</button></p>}
                 <Panel />

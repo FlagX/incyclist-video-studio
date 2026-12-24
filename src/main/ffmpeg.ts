@@ -65,11 +65,12 @@ let hardwareDecoding = true
 export const resetHardwareDecoding = () => { hardwareDecoding = true }
 
 /**
- * Decodes with the graphics hardware (saves most of the CPU time with 4K HEVC) and falls back to software.
+ * Decodes HEVC with the graphics hardware (saves most of the CPU time with 4K) and falls back to software.
+ * H.264 is always decoded in software: that is several times faster than copying the frames back from the hardware.
  * A hardware decoder can also hang without an error, e.g. in a virtual machine: it is not used again then.
  */
-export const runDecoding = async (args: (decoder: string[]) => string[], options: RunOptions = {}): Promise<void> => {
-    if (hardwareDecoding) {
+export const runDecoding = async (codec: string | undefined, args: (decoder: string[]) => string[], options: RunOptions = {}): Promise<void> => {
+    if (hardwareDecoding && codec !== 'avc1') {
         try { return await runFfmpeg(args(['-hwaccel', 'auto']), { stallTimeout: 20_000, ...options }) }
         catch (err) {
             if (err instanceof CancelledError) throw err

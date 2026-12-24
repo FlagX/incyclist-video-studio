@@ -2,10 +2,11 @@ import { useState } from 'react'
 import { locate } from '../../core/job'
 import { gradientAt } from '../../core/track'
 import type { Candidate, Interval } from '../../core/types'
-import { CandidateEditor, exportButtons, ExportSettingsForm } from './CandidateEditor'
+import { CandidateEditor, exportButtons } from './CandidateEditor'
+import { ExportSettingsForm } from './ExportSettings'
 import { clock, duration, km, num, t } from './i18n'
 import {
-    addCandidate, addFiles, chainAll, currentSample, fullRange, openCandidate, removeItem, removeRecording, removeReference, seek, shiftVideos, showRange, suggestNewCandidates, synchronise, updateCandidate, useStudio
+    addCandidate, addFiles, chainAll, currentSample, fullRange, openCandidate, openTab, removeItem, removeRecording, removeReference, seek, shiftVideos, showRange, suggestNewCandidates, synchronise, updateCandidate, useStudio
 } from './store'
 import { Info, TimeInput, usePlan, useThumbnail } from './widgets'
 
@@ -41,7 +42,7 @@ export const FilesPanel = () => {
             <button onClick={videos}>{t('Einzelne Videos …', 'Single videos …')}</button>
         </div>
         {!ready && <p className="muted gap">{t('Dateien und Ordner können auch in das Fenster gezogen werden.', 'You can also drop files and folders onto the window.')}</p>}
-        {ready && <button className="primary next" onClick={() => useStudio.setState({ tab: 'sync' })}>{t('Weiter: Referenzpunkt', 'Next: reference point')} →</button>}
+        {ready && <button className="primary next" onClick={() => openTab('sync')}>{t('Weiter: Referenzpunkt', 'Next: reference point')} →</button>}
         {analysing > 0 && <p className="muted gap">{t('Die Vorschau wird im Hintergrund erstellt, du kannst schon weitermachen.', 'The preview is created in the background, you can go on already.')}</p>}
     </>
 }
@@ -95,7 +96,7 @@ export const SyncPanel = () => {
                 <div className="row">{[-1, -0.1, 0.1, 1].map(d => <button key={d} onClick={() => shiftVideos(d, rec.id)}>{d > 0 ? '+' : '−'}{num(Math.abs(d), Math.abs(d) < 1 ? 1 : 0)}</button>)}<button onClick={() => seek(t0, true)}>{t('Zum Anfang', 'Go to start')}</button></div></div>)}
         </details>
         <button disabled={analysing > 0} onClick={synchronise}>{sync.references.length ? t('Referenzpunkte verwerfen, automatisch abgleichen', 'Discard reference points, match automatically') : t('Automatisch abgleichen', 'Match automatically')}</button>
-        <button className="primary next" onClick={() => useStudio.setState({ tab: 'candidates' })}>{t('Weiter: Kandidaten', 'Next: candidates')} →</button>
+        <button className="primary next" onClick={() => openTab('candidates')}>{t('Weiter: Kandidaten', 'Next: candidates')} →</button>
     </>
 }
 
@@ -150,7 +151,7 @@ const CandidateCard = ({ candidate: c }: { candidate: Candidate }) => {
             {picture ? <img src={picture} alt="" /> : <span className="noimage" />}
             <span><strong>{c.name}</strong>
                 {plan?.route ? <small>{km(plan.route.distance)} · {duration(plan.route.duration)} · {num(plan.route.ascent)} {t('hm', 'm up')} · max {num(steepest)}{'\u00a0'}%</small> : <small className="warn">{t('Kein Video', 'No video')}</small>}
-                <small>{plan && plan.problems.length > 0 && <b className="warn">{plan.problems.length} {plan.problems.length === 1 ? t('Auffälligkeit', 'finding') : t('Auffälligkeiten', 'findings')} </b>}{exported[c.id] && <b className="ok">✓ {t('exportiert', 'exported')} </b>}{next && `→ ${next.name}`}</small></span>
+                <small>{plan && plan.issues.length > 0 && (plan.open.length ? <b className="warn">{plan.open.length} {plan.open.length === 1 ? t('Aufgabe offen', 'open task') : t('Aufgaben offen', 'open tasks')} </b> : <b className="ok">✓ {t('Aufgaben erledigt', 'tasks done')} </b>)}{exported[c.id] && <b className="ok">✓ {t('exportiert', 'exported')} </b>}{next && `→ ${next.name}`}</small></span>
         </button>
         <button className="close static" title={t('Löschen', 'Delete')} onClick={() => removeItem(c.id)}>×</button>
     </div>
@@ -163,7 +164,7 @@ export const CandidatesPanel = () => {
     if (active) return <CandidateEditor key={active.id} candidate={active} />
     return <>
         <h2>{t('Kandidaten', 'Candidates')}</h2>
-        <p className="muted">{t('Ein Kandidat ist ein Stück der Fahrt, das ein eigenes Video wird. Anklicken zum Bearbeiten: Start/Ende, Stopps, Strecke, Angaben, Test.', 'A candidate is a part of the ride that becomes a video. Click it to edit: start/end, stops, track, details, test.')}</p>
+        <p className="muted">{t('Ein Kandidat ist ein Stück der Fahrt, das ein eigenes Video wird. Anklicken zum Bearbeiten: Start/Ende, Stopps, Aufgaben, Strecke, Angaben, Test.', 'A candidate is a part of the ride that becomes a video. Click it to edit: start/end, stops, tasks, track, details, test.')}</p>
         {candidates.map(c => <CandidateCard key={c.id} candidate={c} />)}
         <NewCandidate />
         <div className="row wrap">

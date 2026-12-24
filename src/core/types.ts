@@ -1,3 +1,5 @@
+import { readSettings, STANDARD } from './presets'
+
 /**
  * All times named `t` are "ride time": seconds since the epoch, on the clock of the GPS recording.
  * Video-local times (seconds from the start of a recording or file) are always named explicitly.
@@ -137,10 +139,33 @@ export interface StopSettings {
 }
 
 export interface ExportSettings {
-    height: 720 | 1080 | 1440 | 2160
-    quality: 'small' | 'normal' | 'high'
+    codec: 'h264' | 'h265'
+    /** 0: as recorded */
+    height: 0 | 720 | 1080 | 1440 | 2160
+    /** 0: that of the recording, halved until it is 30 at most */
+    fps: 0 | 24 | 25 | 30 | 50 | 60
+    /** constant quality (`crf`, lower is better), or average `bitrate` in Mbit/s */
+    mode: 'quality' | 'bitrate'
+    crf: number
+    bitrate: number
+    /** slower: smaller file with the same quality. Only for the software encoder. */
+    speed: 'fast' | 'medium' | 'slow'
     encoder: 'software' | 'hardware'
     cropTo16x9: boolean
+}
+
+export type ProblemKind = 'gradient' | 'speed' | 'slow' | 'gps' | 'jump'
+export type Solution = 'smooth' | 'limit' | 'constant' | 'linear' | 'cut' | 'marker' | 'keep'
+
+/** What the user has done about a problem */
+export interface Decision extends Interval {
+    id: string
+    kind: ProblemKind
+    value: number
+    /** one after the other, the last one counts */
+    solutions: Solution[]
+    /** ids of the corrections and cuts, or keys of the markers that were added */
+    created: string[]
 }
 
 export interface Project {
@@ -154,6 +179,7 @@ export interface Project {
     cuts: Cut[]
     /** Whether a cut is written to the XML, by `Join.key`. Without entry it depends on the distance that is skipped. */
     markers: Record<string, boolean>
+    decisions: Decision[]
     candidates: Candidate[]
     exportSettings: ExportSettings
 }
@@ -167,8 +193,9 @@ export const defaultProject = (): Project => ({
     corrections: [],
     cuts: [],
     markers: {},
+    decisions: [],
     candidates: [],
-    exportSettings: { height: 1080, quality: 'normal', encoder: 'software', cropTo16x9: true }
+    exportSettings: STANDARD
 })
 
 /** Reads a project file, also those of version 0.1 */
@@ -176,8 +203,8 @@ export const readProject = (json: string): Project | undefined => {
     const saved = JSON.parse(json)
     if (![1, 2].includes(saved?.version) || !Array.isArray(saved.videoFiles)) return undefined
     const base = defaultProject()
-    const { height, quality, encoder, cropTo16x9, chain, loop, country = '', description = '' } = { ...base.exportSettings, ...saved.exportSettings }
-    const project: Project = { ...base, ...saved, version: 2, sync: { ...base.sync, ...saved.sync }, exportSettings: { height, quality, encoder, cropTo16x9 } }
+    const { chain, loop, country = '', description = '' } = saved.exportSettings ?? {}
+    const project: Project = { ...base, ...saved, version: 2, sync: { ...base.sync, ...saved.sync }, exportSettings: readSettings(saved.exportSettings) }
     if (saved.version === 1) {
         const old: (Interval & { id: string, name: string, previewT: number, enabled: boolean })[] = saved.segments ?? []
         project.candidates = old.map((s, i) => ({ ...s, country, description, parts: [], next: chain ? old[i + 1]?.id ?? (loop && i ? old[0].id : undefined) : undefined }))

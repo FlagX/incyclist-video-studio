@@ -2,11 +2,12 @@ import { iso1A2Code } from '@rapideditor/country-coder'
 import { create } from 'zustand'
 import { parseGpx } from '../../core/gpx'
 import { createExportJob } from '../../core/job'
-import type { Problem } from '../../core/problems'
+import { type Issue, reopen, solve } from '../../core/issues'
+import { type Preset, readPresets, sameSettings, STANDARD } from '../../core/presets'
 import { chain, mergeCuts, newCandidate, newId, suggestCandidates, suggestCuts } from '../../core/suggest'
 import { autoSync, type Placement, placeRecordings, type SyncMethod, withReference } from '../../core/sync'
 import { buildTrack, markClimb, type RideTrack, sampleTrack, type TerrainSample } from '../../core/track'
-import { type Candidate, type Correction, type Cut, defaultProject, type Interval, type NewCorrection, type Project, readProject, type Recording, type TrackPoint } from '../../core/types'
+import { type Candidate, type Correction, type Cut, defaultProject, type ExportSettings, type Interval, type NewCorrection, type Project, readProject, type Recording, type Solution, type TrackPoint } from '../../core/types'
 import type { ExportedRoute, ExportProgress } from '../../main/exporter'
 import { mediaUrl, type StudioApi } from '../../preload/api'
 import { num, t } from './i18n'
@@ -16,7 +17,7 @@ declare global { interface Window { studio: StudioApi } }
 export type Tool = 'select' | 'move' | 'match'
 export type Tab = 'files' | 'sync' | 'candidates'
 /** what is done with the open candidate */
-export type Step = 'range' | 'stops' | 'track' | 'meta' | 'test'
+export type Step = 'range' | 'stops' | 'tasks' | 'track' | 'meta' | 'test'
 
 interface State {
     project: Project
@@ -38,6 +39,8 @@ interface State {
     skipCuts: boolean
     selection?: Interval
     selectedId?: string
+    /** entry of the task list */
+    issueId?: string
     view: Interval
     tab: Tab
     step: Step
@@ -50,6 +53,9 @@ interface State {
     exportProgress?: ExportProgress & { total: number }
     /** by id of the candidate */
     exported: Record<string, ExportedRoute>
+    /** export settings of the user, for all projects */
+    presets: Preset[]
+    defaultPreset?: string
     undoStack: Project[]
     redoStack: Project[]
 }
@@ -57,7 +63,7 @@ interface State {
 const initial = (): State => ({
     project: defaultProject(), recordings: [], points: [], rideName: '', media: {}, placements: [], time: 0, playing: false, skipCuts: true,
     view: { t0: 0, t1: 1 }, tab: 'files', step: 'range', activeId: undefined, tool: 'select', speed: 1, analysing: 0, messages: [], undoStack: [], redoStack: [], file: undefined, terrain: undefined, track: undefined,
-    syncInfo: undefined, selection: undefined, selectedId: undefined, busy: undefined, exportProgress: undefined, exported: {}
+    syncInfo: undefined, selection: undefined, selectedId: undefined, busy: undefined, exportProgress: undefined, exported: {}, issueId: undefined, presets: [], defaultPreset: undefined
 })
 
 export const useStudio = create<State>(initial)
@@ -99,6 +105,14 @@ export const fullRange = (): Interval => {
     return { t0: 0, t1: 1 }
 }
 
+/** What the timeline shows: the whole ride, or only the open candidate. In the step where its edges are moved there is some space around it. */
+export const viewRange = (): Interval => {
+    const full = fullRange(), { tab, step } = get(), c = tab === 'candidates' ? activeCandidate() : undefined
+    if (!c) return full
+    const margin = step === 'range' ? Math.max(60, (c.t1 - c.t0) * 0.1) : 0
+    return { t0: Math.max(full.t0, c.t0 - margin), t1: Math.min(full.t1, c.t1 + margin) }
+}
+
 // ---- changes of the project, with undo ----------------------------------------------------------------------
 
 let lastGroup: string | undefined
@@ -125,6 +139,7 @@ const step = (from: 'undoStack' | 'redoStack', to: 'undoStack' | 'redoStack') =>
     set(s => ({ project: next, selectedId: undefined, exported: {}, [from]: s[from].slice(0, -1), [to]: [...s[to], project] }))
     refresh(project)
     if (!next.candidates.some(c => c.id === get().activeId)) set({ activeId: undefined })
+    setView(get().view)
 }
 export const undo = () => step('undoStack', 'redoStack')
 export const redo = () => step('redoStack', 'undoStack')
@@ -132,8 +147,8 @@ export const redo = () => step('redoStack', 'undoStack')
 // ---- time and view ------------------------------------------------------------------------------------------
 
 export const seek = (time: number, show = false) => {
-    const full = fullRange()
-    time = Math.min(full.t1, Math.max(full.t0, time))
+    const limits = viewRange()
+    time = Math.min(limits.t1, Math.max(limits.t0, time))
     const { view } = get()
     set({ time })
     if (show && (time < view.t0 || time > view.t1)) {
@@ -143,7 +158,7 @@ export const seek = (time: number, show = false) => {
 }
 
 export const setView = ({ t0, t1 }: Interval) => {
-    const full = fullRange(), length = Math.min(full.t1 - full.t0, Math.max(10, t1 - t0))
+    const full = viewRange(), length = Math.min(full.t1 - full.t0, Math.max(10, t1 - t0))
     const start = Math.min(full.t1 - length, Math.max(full.t0, t0 + (t1 - t0 - length) / 2))
     set({ view: { t0: start, t1: start + length } })
 }
@@ -332,15 +347,21 @@ export const openCandidate = (id: string, step: Step = 'range') => {
     const c = get().project.candidates.find(c => c.id === id)
     if (!c) return
     const { time } = get()
-    set({ activeId: id, tab: 'candidates', selection: undefined, selectedId: undefined, tool: 'select', playing: false })
+    set({ activeId: id, tab: 'candidates', selection: undefined, selectedId: undefined, issueId: undefined, tool: 'select', playing: false })
     if (time < c.t0 || time > c.t1) seek(c.t0)
-    showRange(c)
     setStep(step)
+    setView(viewRange())
 }
-export const closeCandidate = () => { set({ activeId: undefined, selectedId: undefined, playing: false }); setView(fullRange()) }
+export const closeCandidate = () => { set({ activeId: undefined, selectedId: undefined, issueId: undefined, selection: undefined, playing: false }); setView(fullRange()) }
 export const setStep = (step: Step) => {
+    const { view } = get(), c = activeCandidate(), all = !!c && view.t0 <= c.t0 && view.t1 >= c.t1
     set({ step, playing: false, tool: 'select' })
     if (step === 'test') set({ skipCuts: true })
+    setView(all ? viewRange() : view)
+}
+export const openTab = (tab: Tab) => {
+    set({ tab, tool: 'select', playing: false })
+    if (activeCandidate()) setView(viewRange())
 }
 /** with some space on both sides */
 export const showRange = ({ t0, t1 }: Interval, margin = (t1 - t0) * 0.04) => setView({ t0: t0 - margin, t1: t1 + margin })
@@ -417,16 +438,15 @@ export const markClimbHere = (edge: 'start' | 'end') => {
     notify(t(`Höhenprofil um ${num(Math.abs(moved))} m nach ${moved > 0 ? 'hinten' : 'vorn'} verschoben.`, `Elevation profile moved ${moved > 0 ? 'forwards' : 'backwards'} by ${num(Math.abs(moved))} m.`), true)
 }
 
-export const fixProblems = (problems: Problem[]) => {
-    const { project } = get()
-    const corrections = [...project.corrections], cuts = [...project.cuts], markers = { ...project.markers }
-    for (const { fix } of problems) {
-        if (!fix) continue
-        if ('correction' in fix) corrections.push({ ...fix.correction, id: newId() } as Correction)
-        else if ('cut' in fix) cuts.push({ id: newId(), ...fix.cut, source: 'manual', enabled: true })
-        else markers[fix.marker] = true
-    }
-    edit({ corrections, cuts: cuts.sort(byTime), markers })
+/** without solution: the recommended one of each */
+export const solveIssues = (issues: Issue[], solution?: Solution) =>
+    edit(issues.reduce((changes, i) => ({ ...changes, ...solve(changes, i, solution ?? i.recommended) }), get().project))
+export const reopenIssue = (issue: Issue) => edit(reopen(get().project, issue))
+export const showIssue = (issue: Issue, zoom = true) => {
+    set({ issueId: issue.id, selectedId: undefined, selection: undefined, playing: false })
+    if (get().step !== 'tasks') setStep('tasks')
+    if (zoom) showRange(issue, 40)
+    seek((issue.t0 + issue.t1) / 2, true)
 }
 
 export const loadTerrain = async () => {
@@ -447,13 +467,37 @@ export const loadTerrain = async () => {
     return true
 }
 
+// ---- export presets -----------------------------------------------------------------------------------------
+
+const storePresets = (presets: Preset[], defaultPreset: string | undefined) => {
+    set({ presets, defaultPreset })
+    void guarded(undefined, () => window.studio.savePresets(JSON.stringify({ presets, defaultId: defaultPreset }, null, 2)))
+}
+export const loadPresets = async () => {
+    const { presets, defaultId } = readPresets(await window.studio.loadPresets())
+    const settings = presets.find(p => p.id === defaultId)?.settings
+    set(s => ({
+        presets, defaultPreset: settings && defaultId,
+        // only a project that has not been touched yet
+        project: settings && !s.project.videoFiles.length && !s.project.gpxFile && sameSettings(s.project.exportSettings, STANDARD) ? { ...s.project, exportSettings: settings } : s.project
+    }))
+}
+/** the same name replaces the preset */
+export const savePreset = (name: string, settings: ExportSettings) => {
+    const { presets, defaultPreset } = get(), old = presets.find(p => p.name === name)
+    storePresets(old ? presets.map(p => p === old ? { ...p, settings } : p) : [...presets, { id: newId(), name, settings }], defaultPreset)
+}
+export const deletePreset = (id: string) => { const { presets, defaultPreset } = get(); storePresets(presets.filter(p => p.id !== id), defaultPreset === id ? undefined : defaultPreset) }
+export const setDefaultPreset = (id: string | undefined) => storePresets(get().presets, id)
+
 // ---- project files ------------------------------------------------------------------------------------------
 
 const loadProject = async (json: string, file?: string) => {
     const project = readProject(json)
     if (!project) throw new Error(t('Keine gültige Projektdatei', 'Not a valid project file'))
     needsSync = !project.candidates.length
-    set({ ...initial(), project, file, busy: get().busy })
+    const { busy, presets, defaultPreset } = get()
+    set({ ...initial(), project, file, busy, presets, defaultPreset })
     if (project.gpxFile) await loadGpx(project.gpxFile)
     if (project.track.eleSource !== 'recorded' && get().track && await loadTerrain()) refresh()
     if (project.videoFiles.length) await loadVideos(project.videoFiles)

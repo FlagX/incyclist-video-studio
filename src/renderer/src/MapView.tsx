@@ -62,7 +62,8 @@ export const MapView = () => {
         const open = tab === 'candidates' ? activeId : undefined
         for (const c of project.candidates.filter(c => open ? c.id === open : c.enabled)) for (const k of keptIntervals(c, placements, project.cuts)) add(k, { color: '#1f9d55', weight: 5 })
         if (selection) add(selection, { color: '#f1c40f', weight: 7, opacity: 0.8 })
-        for (const c of project.cuts) {
+        const scope = open && project.candidates.find(c => c.id === open)
+        for (const c of project.cuts.filter(c => !scope || (c.t0 < scope.t1 && c.t1 > scope.t0))) {
             const s = currentSample(track, (c.t0 + c.t1) / 2)!
             L.circleMarker([s.lat, s.lng], { radius: 7, weight: 2, color: '#e67e22', fillColor: c.enabled ? '#e67e22' : '#14181d', fillOpacity: 1, bubblingMouseEvents: false })
                 .bindTooltip(`${duration(c.t1 - c.t0)} · ${c.enabled ? t('entfernt – Klick: behalten', 'removed – click: keep') : t('bleibt – Klick: entfernen', 'kept – click: remove')}`)
@@ -83,6 +84,13 @@ export const MapView = () => {
         fitted.current = points
         map.current!.fitBounds(L.latLngBounds(line(track, { t0: track.t0, t1: track.t1 })), { padding: [20, 20] })
     }, [track, points])
+
+    // the open candidate fills the map, and afterwards the whole ride again
+    useEffect(() => {
+        if (!track || fitted.current !== points) return
+        const c = tab === 'candidates' ? project.candidates.find(c => c.id === activeId) : undefined
+        map.current!.fitBounds(L.latLngBounds(line(track, c ?? { t0: track.t0, t1: track.t1 })), { padding: [20, 20], animate: false })
+    }, [tab === 'candidates' && activeId])
 
     useEffect(() => {
         const s = currentSample(track, time), m = marker.current!

@@ -27,6 +27,9 @@ export interface StudioApi {
     openProject(): Promise<{ file: string, json: string } | undefined>
     autosave(json: string): Promise<void>
     loadAutosave(): Promise<string | undefined>
+    /** export presets of the user, for all projects */
+    savePresets(json: string): Promise<void>
+    loadPresets(): Promise<string | undefined>
     /** undefined: cancelled */
     export(job: ExportJob): Promise<ExportedRoute[] | undefined>
     cancelExport(): Promise<void>

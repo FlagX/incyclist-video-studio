@@ -3,9 +3,10 @@ import { access, readFile, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { Readable } from 'node:stream'
 import { app, BrowserWindow, dialog, ipcMain, protocol, session, shell } from 'electron'
-import { CancelledError, runFfmpeg, setFfmpegPath } from './ffmpeg'
-import { exportCandidates, exportedFiles, type ExportJob, PREVIEW_CROP } from './exporter'
+import { CancelledError, setFfmpegPath } from './ffmpeg'
+import { exportCandidates, exportedFiles, type ExportJob } from './exporter'
 import { createProxy, expandFolders, measureMotion, scanVideos } from './media'
+import { previewPicture } from './picture'
 import { terrainElevations } from './terrain'
 
 const binary = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg'
@@ -48,12 +49,7 @@ const choose = async (options: Electron.OpenDialogOptions) => {
 const VIDEO_FILTER = { name: 'Video', extensions: ['mp4', 'mov', 'MP4', 'MOV'] }
 const PROJECT_FILTER = { name: 'Incyclist Video Studio', extensions: ['ivsproj'] }
 
-const thumbnail = async (file: string, time: number) => {
-    const chunks: Buffer[] = []
-    await runFfmpeg(['-ss', Math.max(0, time).toFixed(3), '-i', file, '-map', '0:v:0', '-frames:v', '1',
-        '-vf', `${PREVIEW_CROP},scale=384:216,format=yuvj420p`, '-c:v', 'mjpeg', '-q:v', '4', '-f', 'image2pipe', 'pipe:1'], { onData: c => chunks.push(c) })
-    return `data:image/jpeg;base64,${Buffer.concat(chunks).toString('base64')}`
-}
+const thumbnail = async (file: string, time: number) => `data:image/jpeg;base64,${(await previewPicture(file, time)).toString('base64')}`
 
 const startExport = async (job: ExportJob) => {
     if (exporting) throw new Error('An export is already running')
@@ -80,7 +76,7 @@ const startExport = async (job: ExportJob) => {
 const handlers: Record<string, (...args: any[]) => unknown> = {
     chooseVideos: () => choose({ properties: ['openFile', 'multiSelections'], filters: [VIDEO_FILTER] }),
     chooseVideoFolder: () => choose({ properties: ['openDirectory'] }),
-    chooseImage: async () => (await choose({ properties: ['openFile'], filters: [{ name: 'JPG, PNG', extensions: ['jpg', 'jpeg', 'png', 'JPG', 'JPEG', 'PNG'] }] }))[0],
+    chooseImage: async () => (await choose({ properties: ['openFile'], filters: [{ name: 'JPG, PNG, WebP', extensions: ['jpg', 'jpeg', 'png', 'webp', 'JPG', 'JPEG', 'PNG', 'WEBP'] }] }))[0],
     expand: (paths: string[]) => expandFolders(paths),
     chooseGpx: async () => (await choose({ properties: ['openFile'], filters: [{ name: 'GPX', extensions: ['gpx', 'GPX'] }] }))[0],
     chooseFolder: async () => (await choose({ properties: ['openDirectory', 'createDirectory'] }))[0],
@@ -113,6 +109,8 @@ const handlers: Record<string, (...args: any[]) => unknown> = {
     },
     autosave: (json: string) => writeFile(userFile('autosave.json'), json),
     loadAutosave: () => readFile(userFile('autosave.json'), 'utf8').catch(() => undefined),
+    savePresets: (json: string) => writeFile(userFile('presets.json'), json),
+    loadPresets: () => readFile(userFile('presets.json'), 'utf8').catch(() => undefined),
     export: startExport,
     cancelExport: () => exporting?.abort(),
     reveal: (file: string) => shell.showItemInFolder(file)

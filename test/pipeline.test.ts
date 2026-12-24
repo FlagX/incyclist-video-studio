@@ -56,6 +56,8 @@ describe.skipIf(!existsSync(path.join(data, 'truth.json')))('simulated ride', ()
     let placements: ReturnType<typeof placeRecordings>
 
     beforeAll(async () => {
+        // shows where the time goes if a slow computer runs into the timeout
+        const start = Date.now(), done = (step: string) => console.log(`${step}: ${((Date.now() - start) / 1000).toFixed(1)} s`)
         const files = await expandFolders([data])
         expect(files.filter(f => f.endsWith('.gpx'))).toHaveLength(1)
         const { recordings, errors } = await scanVideos(files.filter(f => f.endsWith('.MP4')))
@@ -65,7 +67,9 @@ describe.skipIf(!existsSync(path.join(data, 'truth.json')))('simulated ride', ()
         await Promise.all(recordings.map(async rec => {
             // asked for twice at the same time, as it happens when files are added one after the other
             const [proxies] = await Promise.all([0, 1].map(() => Promise.all(rec.chapters.map(c => createProxy(c.path, c.duration, path.join(out, 'proxy'))))))
+            done(`preview of ${rec.name}`)
             rec.motion = await measureMotion(proxies)
+            done(`motion of ${rec.name}`)
         }))
         const track = buildTrack(parseGpx(readFileSync(path.join(data, 'activity_garmin.gpx'), 'utf8')).points, project.track)
         const res = autoSync(recordings, track, () => 7200)
@@ -77,8 +81,11 @@ describe.skipIf(!existsSync(path.join(data, 'truth.json')))('simulated ride', ()
         const [t0, t1] = [candidates[0].t1 - 80, candidates[1].t0 + 80]
         const all = { ...candidates[0], id: 'all', name: 'Alles', t0, t1, next: undefined, parts: [{ id: 'p', name: 'Mitte', t0: t0 + 10, t1: t0 + 60 }] }
         project = { ...project, cuts, candidates: [...candidates, all] }
-        project.exportSettings = { ...project.exportSettings, height: 720, quality: 'small' }
-        routes = await exportCandidates(createExportJob(project, placements, track, path.join(out, 'export')), p => progress.push(p.progress))
+        project.exportSettings = { ...project.exportSettings, height: 720, crf: 26 }
+        routes = await exportCandidates(createExportJob(project, placements, track, path.join(out, 'export')), p => {
+            if (p.step === 'finish') done(`video ${p.item + 1}`)
+            progress.push(p.progress)
+        })
     }, 180_000)
 
     afterAll(() => rmSync(out, { recursive: true, force: true }))

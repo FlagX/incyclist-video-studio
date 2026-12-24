@@ -5,6 +5,7 @@ import type { RideTrack } from '../core/track'
 import type { ExportSettings, RoutePart } from '../core/types'
 import { runDecoding, runFfmpeg } from './ffmpeg'
 import { readVideoInfo } from './media'
+import { PREVIEW_CROP, previewPicture } from './picture'
 
 export interface ExportItem {
     id: string
@@ -33,34 +34,39 @@ export interface ExportedRoute { id: string, title: string, xml: string, video: 
 
 export const exportedFiles = (base: string) => [`${base}.xml`, `${base}.gpx`, `${base}.mp4`, `${base}_preview.jpg`]
 
-const CRF = { small: 26, normal: 22, high: 18 }
-const HARDWARE: { args: (q: number) => string[] }[] = [
-    { args: q => ['-c:v', 'h264_videotoolbox', '-q:v', String(110 - 2 * q), '-allow_sw', '0'] },
-    { args: q => ['-c:v', 'h264_nvenc', '-preset', 'p5', '-rc', 'vbr', '-cq', String(q + 1), '-b:v', '0'] },
-    { args: q => ['-c:v', 'h264_qsv', '-global_quality', String(q + 1)] },
-    { args: q => ['-c:v', 'h264_amf', '-rc', 'cqp', '-qp_i', String(q), '-qp_p', String(q + 2)] }
+type EncoderArgs = (s: ExportSettings) => string[]
+const rate = (s: ExportSettings) => ['-b:v', `${s.bitrate}M`, '-maxrate', `${s.bitrate * 1.5}M`, '-bufsize', `${s.bitrate * 2}M`]
+/** hvc1: players of Apple and Chromium do not accept the default tag of ffmpeg */
+const format = (s: ExportSettings) => s.codec === 'h265' ? ['-profile:v', 'main', '-tag:v', 'hvc1'] : ['-profile:v', 'high']
+const name = (s: ExportSettings) => s.codec === 'h265' ? 'hevc' : 'h264'
+
+const HARDWARE: EncoderArgs[] = [
+    s => ['-c:v', `${name(s)}_videotoolbox`, ...(s.mode === 'bitrate' ? rate(s) : ['-q:v', String(110 - 2 * s.crf)]), '-allow_sw', '0'],
+    s => ['-c:v', `${name(s)}_nvenc`, '-preset', 'p5', '-rc', 'vbr', ...(s.mode === 'bitrate' ? rate(s) : ['-cq', String(s.crf + 1), '-b:v', '0'])],
+    s => ['-c:v', `${name(s)}_qsv`, ...(s.mode === 'bitrate' ? rate(s) : ['-global_quality', String(s.crf + 1)])],
+    s => ['-c:v', `${name(s)}_amf`, ...(s.mode === 'bitrate' ? ['-rc', 'vbr_peak', ...rate(s)] : ['-rc', 'cqp', '-qp_i', String(s.crf), '-qp_p', String(s.crf + 2)])]
 ]
+const software: EncoderArgs = s => ['-c:v', s.codec === 'h265' ? 'libx265' : 'libx264', '-preset', s.speed, ...(s.mode === 'bitrate' ? rate(s) : ['-crf', String(s.crf)]),
+    ...(s.codec === 'h265' ? ['-x265-params', 'log-level=error:open-gop=0'] : [])]
 
 /** first hardware encoder that really works on this computer */
 const chooseEncoder = async (settings: ExportSettings, signal?: AbortSignal): Promise<string[]> => {
-    const q = CRF[settings.quality]
     if (settings.encoder === 'hardware') {
-        for (const { args } of HARDWARE) {
+        for (const encoder of HARDWARE) {
+            const args = [...encoder(settings), ...format(settings)]
             try {
-                await runFfmpeg(['-f', 'lavfi', '-i', 'color=gray:s=1280x720:r=30:d=0.3', '-pix_fmt', 'yuv420p', ...args(q), '-f', 'null', '-'], { signal })
-                return args(q)
+                await runFfmpeg(['-f', 'lavfi', '-i', 'color=gray:s=1280x720:r=30:d=0.3', '-pix_fmt', 'yuv420p', ...args, '-f', 'null', '-'], { signal, stallTimeout: 15_000 })
+                return args
             }
             catch (err) { if (signal?.aborted) throw err }
         }
     }
-    return ['-c:v', 'libx264', '-preset', 'medium', '-crf', String(q)]
+    return [...software(settings), ...format(settings)]
 }
-
-export const PREVIEW_CROP = "crop='min(iw,ih*16/9)':'min(ih,iw*9/16)'"
 
 const filters = (s: ExportSettings) => [
     ...(s.cropTo16x9 ? [PREVIEW_CROP] : []),
-    `scale=-2:'min(${s.height},ih)':flags=lanczos:out_range=tv`, 'setsar=1', 'format=yuv420p'
+    `scale=-2:'${s.height ? `min(${s.height},ih)` : 'trunc(ih/2)*2'}':flags=lanczos:out_range=tv`, 'setsar=1', 'format=yuv420p'
 ]
 
 export const exportCandidates = async (job: ExportJob, onProgress: (p: ExportProgress) => void, signal?: AbortSignal): Promise<ExportedRoute[]> => {
@@ -77,19 +83,26 @@ export const exportCandidates = async (job: ExportJob, onProgress: (p: ExportPro
     const results: ExportedRoute[] = []
 
     try {
+        // the preview images first as well: an image file can be missing or damaged
+        const pictures: Buffer[] = []
+        for (const item of job.items) {
+            try { pictures.push(await previewPicture(item.preview.path, item.preview.time, signal)) }
+            catch (err) { throw signal?.aborted ? err : new Error(`"${item.title}": ${(err as Error).message}`) }
+        }
         for (const [index, item] of job.items.entries()) {
-            const { fps } = item, rate = fps.num / fps.den
+            const { fps } = item, frameRate = fps.num / fps.den
             const total = item.pieces.reduce((s, p) => s + p.frames, 0)
             const encoded: Piece[] = [], files: string[] = []
             let done = 0, lostMarker = false
 
             for (const [i, piece] of item.pieces.entries()) {
                 const file = path.join(temp, `${index}-${i}.mp4`)
-                await runDecoding(decoder => ['-y', ...decoder, '-ss', piece.start.toFixed(4), '-i', piece.path, '-map', '0:v:0', '-an', '-dn', '-sn', '-map_metadata', '-1',
+                const codec = (await readVideoInfo(piece.path)).video?.codec
+                await runDecoding(codec, decoder => ['-y', ...decoder, '-ss', piece.start.toFixed(4), '-i', piece.path, '-map', '0:v:0', '-an', '-dn', '-sn', '-map_metadata', '-1',
                     '-vf', [`fps=${fps.num}/${fps.den}`, ...filters(settings)].join(','), '-frames:v', String(piece.frames), ...encoder,
                     // short distance between key frames: Incyclist jumps within the video. No B-frames: the pieces are joined without gaps
-                    '-g', String(Math.round(rate)), '-bf', '0', '-profile:v', 'high', '-video_track_timescale', String(fps.num), file],
-                    { signal, onProgress: s => onProgress({ item: index, step: 'video', progress: Math.min(1, (done + s * rate) / total) }) })
+                    '-g', String(Math.round(frameRate)), '-bf', '0', '-video_track_timescale', String(fps.num), file],
+                    { signal, onProgress: s => onProgress({ item: index, step: 'video', progress: Math.min(1, (done + s * frameRate) / total) }) })
 
                 // the end of a file can have fewer frames than announced: what counts is what is in the video
                 const frames = (await readVideoInfo(file)).video?.frames ?? 0
@@ -108,13 +121,9 @@ export const exportCandidates = async (job: ExportJob, onProgress: (p: ExportPro
             const joined = path.join(temp, `${index}.mp4`)
             await runFfmpeg(['-y', '-f', 'concat', '-safe', '0', '-i', list, '-map', '0:v:0', '-c', 'copy', '-video_track_timescale', String(fps.num), '-movflags', '+faststart', joined], { signal })
 
-            const picture = path.join(temp, `${index}.jpg`)
-            await runFfmpeg(['-y', '-ss', item.preview.time.toFixed(3), '-i', item.preview.path, '-map', '0:v:0', '-frames:v', '1',
-                '-vf', `${PREVIEW_CROP},scale=384:216:flags=lanczos:out_range=pc,format=yuvj420p`, '-q:v', '2', '-update', '1', picture], { signal })
-
             const [xml, gpx, video, preview] = exportedFiles(item.base).map(name => path.join(job.dir, name))
             await rename(joined, video)
-            await rename(picture, preview)
+            await writeFile(preview, pictures[index])
             await writeFile(gpx, toRouteGpx(item.title, route))
             await writeFile(xml, toRouteXml({
                 ...item, preview: path.basename(preview),

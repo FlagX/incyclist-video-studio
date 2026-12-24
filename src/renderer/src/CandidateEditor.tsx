@@ -1,14 +1,15 @@
 import { useState } from 'react'
 import { totalLength } from '../../core/intervals'
 import { locate } from '../../core/job'
-import type { Problem } from '../../core/problems'
 import { newId } from '../../core/suggest'
-import type { Candidate, Correction, Cut, ElevationSource, ExportSettings, Interval, RoutePart } from '../../core/types'
+import type { Candidate, Correction, Cut, ElevationSource, Interval, RoutePart } from '../../core/types'
+import { ExportSettingsForm } from './ExportSettings'
 import { clock, duration, km, num, t } from './i18n'
 import {
-    addCorrection, closeCandidate, countryAt, currentSample, edit, endGroup, fixProblems, loadTerrain, markClimbHere, removeItem, runExport, seek, setEdge, setMarker, setStep, showRange, splitCandidate, type Step,
+    addCorrection, closeCandidate, countryAt, currentSample, edit, endGroup, loadTerrain, markClimbHere, notify, removeItem, runExport, seek, setEdge, setMarker, setStep, showRange, splitCandidate, type Step,
     suggestNewCuts, toggleCut, updateCandidate, useStudio
 } from './store'
+import { TasksStep } from './Tasks'
 import { Info, type Plan, Slider, TimeInput, usePlan, useThumbnail } from './widgets'
 
 type Props = { candidate: Candidate, plan: Plan }
@@ -42,12 +43,11 @@ const MarkerSelect = ({ id, distance }: { id: string, distance: number }) => {
 
 const StopsStep = ({ candidate: c, plan }: Props) => {
     const { track, placements, project: { cuts, stops }, selectedId } = useStudio()
-    const [all, setAll] = useState(false), [video, setVideo] = useState(''), [state, setState] = useState('')
+    const [video, setVideo] = useState(''), [state, setState] = useState('')
     const [from, setFrom] = useState<number>(), [to, setTo] = useState<number>(), [min, setMin] = useState(0)
     const set = (change: Partial<typeof stops>) => edit({ stops: { ...stops, ...change } }, 'stops')
-    const scope: Interval = all ? { t0: track!.t0, t1: track!.t1 } : c
     const videoOf = (i: Interval) => placements.findIndex(p => overlaps(i, p))
-    const shown = cuts.filter(cut => overlaps(cut, scope) && (!video || placements[videoOf(cut)]?.rec.id === video) && (!state || cut.enabled === (state === 'cut'))
+    const shown = cuts.filter(cut => overlaps(cut, c) && (!video || placements[videoOf(cut)]?.rec.id === video) && (!state || cut.enabled === (state === 'cut'))
         && cut.t1 >= (from ?? -Infinity) && cut.t0 <= (to ?? Infinity) && cut.t1 - cut.t0 >= min)
     const off = plan.joins.filter(j => j.kind === 'off')
     const removed = cuts.filter(cut => cut.enabled && overlaps(cut, c))
@@ -63,14 +63,13 @@ const StopsStep = ({ candidate: c, plan }: Props) => {
         </div>
     }
     return <>
-        <p><strong>{removed.length}</strong> {t('Stopps/Schnitte entfernen', 'stops/cuts remove')} <strong>{duration(totalLength(removed))}</strong>. <span className="muted">{t('Anklicken geht auch in der Zeitleiste (Zeile „Stopps“), auf der Karte und im Bild.', 'You can click them in the timeline (row “Stops”), on the map and in the picture as well.')}</span></p>
-        <details open={all || !!video || !!state || from !== undefined || to !== undefined || min > 0}><summary>{t('Filter', 'Filter')} ({shown.length}/{cuts.length})</summary>
-            <label className="field">{t('Bereich', 'Range')}<select value={all ? 'all' : ''} onChange={e => setAll(!!e.target.value)}><option value="">{t('Dieser Kandidat', 'This candidate')}</option><option value="all">{t('Ganze Fahrt', 'Whole ride')}</option></select></label>
-            <label className="field">Video<select value={video} onChange={e => setVideo(e.target.value)}><option value="">{t('Alle', 'All')}</option>{placements.map((p, i) => <option key={p.rec.id} value={p.rec.id}>#{i + 1} {p.rec.name}</option>)}</select></label>
-            <div className="field">{t('Zeit', 'Time')}<span className="row"><TimeInput label={t('von', 'from')} value={from ?? scope.t0} onChange={setFrom} />–<TimeInput label={t('bis', 'to')} value={to ?? scope.t1} onChange={setTo} /></span></div>
+        <p><strong>{removed.length}</strong> {t('Stopps/Schnitte entfernen', 'stops/cuts remove')} <strong>{duration(totalLength(removed))}</strong>. <span className="muted">{t('Anklicken geht auch in der Zeitleiste (Zeile „Stopps“), auf der Karte und im Bild, mit Rechtsklick gibt es mehr.', 'You can click them in the timeline (row “Stops”), on the map and in the picture as well, right-click for more.')}</span></p>
+        <details open={!!video || !!state || from !== undefined || to !== undefined || min > 0}><summary>{t('Filter', 'Filter')} ({shown.length}/{cuts.filter(cut => overlaps(cut, c)).length})</summary>
+            <label className="field">Video<select value={video} onChange={e => setVideo(e.target.value)}><option value="">{t('Alle', 'All')}</option>{placements.map((p, i) => overlaps(p, c) && <option key={p.rec.id} value={p.rec.id}>#{i + 1} {p.rec.name}</option>)}</select></label>
+            <div className="field">{t('Zeit', 'Time')}<span className="row"><TimeInput label={t('von', 'from')} value={from ?? c.t0} onChange={setFrom} />–<TimeInput label={t('bis', 'to')} value={to ?? c.t1} onChange={setTo} /></span></div>
             <label className="field">{t('Mindestdauer', 'Min. length')}<span className="row"><input type="number" min={0} value={min} aria-label={t('Mindestdauer', 'Min. length')} onChange={e => setMin(Number(e.target.value))} /> s</span></label>
             <label className="field">{t('Zustand', 'State')}<select value={state} onChange={e => setState(e.target.value)}><option value="">{t('Alle', 'All')}</option><option value="cut">{t('entfernt', 'removed')}</option><option value="keep">{t('bleibt', 'kept')}</option></select></label>
-            <button onClick={() => { setAll(false); setVideo(''); setState(''); setFrom(undefined); setTo(undefined); setMin(0) }}>{t('Filter zurücksetzen', 'Reset filter')}</button>
+            <button onClick={() => { setVideo(''); setState(''); setFrom(undefined); setTo(undefined); setMin(0) }}>{t('Filter zurücksetzen', 'Reset filter')}</button>
         </details>
         <div className="list">{shown.map(row)}</div>
         {shown.length > 1 && <div className="row gap"><button onClick={() => many(true)}>{t('Alle gezeigten entfernen', 'Remove all shown')}</button><button onClick={() => many(false)}>{t('Alle behalten', 'Keep all')}</button></div>}
@@ -88,28 +87,7 @@ const StopsStep = ({ candidate: c, plan }: Props) => {
     </>
 }
 
-const problemText = (p: Problem) => ({
-    gradient: `${t('Steigungsspitze', 'Gradient spike')} ${num(p.value)} %`,
-    speed: `${t('Geschwindigkeitssprung', 'Jump in speed')} (${num(p.value)} km/h)`,
-    slow: `${t('Zu langsam für Incyclist', 'Too slow for Incyclist')} (${num(p.value, 1)} km/h)`,
-    gps: `${t('GPS-Lücke', 'GPS gap')} ${num(p.value)} s`,
-    jump: `${t('Positionswechsel ohne Cut-Marker', 'Change of position without cut marker')} (${num(p.value)} m)`
-}[p.kind])
-
-const Problems = ({ plan }: { plan: Plan }) => {
-    const { track } = useStudio(), { problems } = plan
-    if (!problems.length) return <Info kind="good">{t('Keine Auffälligkeiten gefunden.', 'Nothing suspicious found.')}</Info>
-    const fixable = problems.filter(p => p.fix)
-    return <>
-        <h3>{t('Automatisch gefunden', 'Found automatically')} ({problems.length})</h3>
-        <div className="list">{problems.map(p => <div className="item" key={p.id}>
-            <button className="link" onClick={() => { seek((p.t0 + p.t1) / 2); showRange(p, 40) }}>{problemText(p)}<small>{duration(p.t0 - track!.t0)} · {km(currentSample(track, p.t0)!.dist)}</small></button>
-            {p.fix && <button onClick={() => fixProblems([p])}>{p.kind === 'slow' ? t('Herausschneiden', 'Cut out') : t('Beheben', 'Fix')}</button>}</div>)}</div>
-        {fixable.length > 1 && <button className="gap" onClick={() => fixProblems(fixable)}>{t('Alle beheben', 'Fix all')} ({fixable.length})</button>}
-    </>
-}
-
-const TrackStep = ({ candidate: c, plan }: Props) => {
+const TrackStep = ({ candidate: c }: Props) => {
     const { track, project, tool, terrain, selection } = useStudio()
     const [max, setMax] = useState(10), [delta, setDelta] = useState(5)
     const { stats } = track!, s = project.track
@@ -127,7 +105,6 @@ const TrackStep = ({ candidate: c, plan }: Props) => {
     const corrections = project.corrections.filter(x => time(x) >= c.t0 - 60 && time(x) <= c.t1 + 60)
     const tool_ = (label: string, hint: string, apply: (r: Interval) => void) => <button disabled={!selection} title={hint} onClick={() => apply(selection!)}>{label}</button>
     return <>
-        <Problems plan={plan} />
         <h3>{t('Steigung an das Bild anpassen', 'Match a climb with the picture')}</h3>
         <p className="muted">{t('Im Video zum Anfang oder Ende einer Steigung gehen und markieren. Das Profil wird so verschoben, dass die Steigung genau zwischen den Punkten liegt.', 'Go to the start or end of a climb in the video and mark it. The profile is moved so that the climb lies exactly between the points.')}</p>
         <div className="row wrap"><button onClick={() => markClimbHere('start')}>◢ {t('Steigung beginnt hier', 'Climb starts here')}</button><button onClick={() => markClimbHere('end')}>{t('Steigung endet hier', 'Climb ends here')} ◣</button></div>
@@ -170,7 +147,12 @@ const MetaStep = ({ candidate: c }: Props) => {
     const inside = time >= c.t0 && time <= c.t1 && !!locate(placements, time)
     const detected = countryAt(c.t0)
     const part = (id: string, change: Partial<RoutePart>, group?: string) => update({ parts: c.parts.map(p => p.id === id ? { ...p, ...change } : p) }, group)
-    const image = async () => { const f = await window.studio.chooseImage(); if (f) update({ previewImage: f }) }
+    const image = async () => {
+        const file = await window.studio.chooseImage()
+        if (!file) return
+        try { await window.studio.thumbnail(file, 0); update({ previewImage: file }) }
+        catch { notify(t('Dieses Bild kann nicht gelesen werden. Möglich sind JPG, PNG und WebP.', 'This image cannot be read. JPG, PNG and WebP are possible.')) }
+    }
     return <>
         <label className="field">{t('Titel', 'Title')}<input value={c.name} onChange={e => update({ name: e.target.value }, 'name')} onBlur={endGroup} /></label>
         <label className="field">{t('Land', 'Country')}<span className="row"><input className="country" value={c.country} maxLength={2} placeholder="DE" onChange={e => update({ country: e.target.value.toUpperCase() }, 'country')} onBlur={endGroup} />
@@ -191,22 +173,6 @@ const MetaStep = ({ candidate: c }: Props) => {
     </>
 }
 
-export const ExportSettingsForm = () => {
-    const { project: { exportSettings: s }, placements, exportProgress } = useStudio()
-    const set = (change: Partial<ExportSettings>) => edit({ exportSettings: { ...s, ...change } })
-    const source = placements[0]?.rec.chapters[0]
-    const wide = source && Math.abs(source.width / source.height - 16 / 9) > 0.02
-    return <fieldset disabled={!!exportProgress}>
-        <label className="field">{t('Auflösung', 'Resolution')}<select value={s.height} onChange={e => set({ height: Number(e.target.value) as ExportSettings['height'] })}>
-            {[720, 1080, 1440, 2160].map(h => <option key={h} value={h}>{h === 2160 ? '4K (2160p)' : `${h}p`}</option>)}</select></label>
-        <label className="field">{t('Qualität', 'Quality')}<select value={s.quality} onChange={e => set({ quality: e.target.value as ExportSettings['quality'] })}>
-            <option value="small">{t('Kleine Datei', 'Small file')}</option><option value="normal">Normal</option><option value="high">{t('Hoch', 'High')}</option></select></label>
-        <label className="field">{t('Berechnung', 'Encoding')}<select value={s.encoder} onChange={e => set({ encoder: e.target.value as ExportSettings['encoder'] })}>
-            <option value="software">{t('Software (beste Qualität)', 'Software (best quality)')}</option><option value="hardware">{t('Grafikkarte (schneller)', 'Graphics card (faster)')}</option></select></label>
-        {wide && <label className="radio"><input type="checkbox" checked={s.cropTo16x9} onChange={e => set({ cropTo16x9: e.target.checked })} />{t('Auf 16:9 zuschneiden', 'Crop to 16:9')}</label>}
-    </fieldset>
-}
-
 /** `only`: one candidate, otherwise all that are enabled */
 export const exportButtons = (only?: string) => {
     const { project: { candidates }, exportProgress: p, exported } = useStudio.getState()
@@ -224,7 +190,7 @@ export const exportButtons = (only?: string) => {
 
 const TestStep = ({ candidate: c, plan }: Props) => {
     const { playing, speed, project: { candidates } } = useStudio()
-    const { route, problems } = plan
+    const { route, open } = plan
     return <>
         <p className="muted">{t('So läuft das fertige Video in Incyclist: links das Bild, darunter Profil, Steigung und Geschwindigkeit. Ein Klick in das Profil springt dorthin.', 'This is how the finished video runs in Incyclist: the picture on the left, below it profile, gradient and speed. Click the profile to go there.')}</p>
         <div className="row"><button className="primary" disabled={!route} onClick={() => { if (!playing) seek(c.t0); useStudio.setState({ playing: !playing }) }}>{playing ? t('Anhalten', 'Stop') : t('Von Anfang an abspielen', 'Play from the start')}</button>
@@ -233,23 +199,23 @@ const TestStep = ({ candidate: c, plan }: Props) => {
             <tr><td>{t('Distanz', 'Distance')}</td><td>{km(route.distance)}</td></tr><tr><td>{t('Dauer', 'Duration')}</td><td>{duration(route.duration)}</td></tr><tr><td>{t('Anstieg', 'Ascent')}</td><td>{num(route.ascent)} m</td></tr>
             <tr><td>Cut-Marker</td><td>{route.points.filter(p => p.cut).length}</td></tr><tr><td>Next-Video</td><td>{candidates.find(o => o.id === c.next)?.name ?? '–'}</td></tr>
         </tbody></table> : <Info kind="warn">{t('Zu wenig Video in diesem Bereich.', 'Not enough video in this range.')}</Info>}
-        {problems.length > 0 && <Info kind="warn">{problems.length} {t('offene Auffälligkeiten', 'open findings')} <button className="link inline" onClick={() => setStep('track')}>{t('ansehen', 'show')}</button></Info>}
+        {open.length > 0 && <Info kind="warn">{open.length} {open.length === 1 ? t('Aufgabe ist noch offen', 'task is still open') : t('Aufgaben sind noch offen', 'tasks are still open')} <button className="link inline" onClick={() => setStep('tasks')}>{t('ansehen', 'show')}</button></Info>}
         <h2>Export</h2>
-        <ExportSettingsForm />
+        <ExportSettingsForm seconds={route?.duration} />
         {route && exportButtons(c.id)}
     </>
 }
 
-const STEPS: Record<Step, (p: Props) => React.ReactNode> = { range: RangeStep, stops: StopsStep, track: TrackStep, meta: MetaStep, test: TestStep }
+const STEPS: Record<Step, (p: Props) => React.ReactNode> = { range: RangeStep, stops: StopsStep, tasks: TasksStep, track: TrackStep, meta: MetaStep, test: TestStep }
 
 export const CandidateEditor = ({ candidate }: { candidate: Candidate }) => {
     const { step } = useStudio(), plan = usePlan(candidate)
     if (!plan) return null
-    const steps: [Step, string][] = [['range', t('Start/Ende', 'Start/end')], ['stops', t('Stopps', 'Stops')], ['track', t('Strecke', 'Track')], ['meta', t('Angaben', 'Details')], ['test', t('Test & Export', 'Test & export')]]
+    const steps: [Step, string][] = [['range', t('Start/Ende', 'Start/end')], ['stops', t('Stopps', 'Stops')], ['tasks', t('Aufgaben', 'Tasks')], ['track', t('Strecke', 'Track')], ['meta', t('Angaben', 'Details')], ['test', 'Export']]
     const index = steps.findIndex(([id]) => id === step), following = steps[index + 1], Content = STEPS[step]
     return <>
         <div className="row head"><button onClick={closeCandidate} title={t('Alle Kandidaten', 'All candidates')}>←</button><h2>{candidate.name}</h2></div>
-        <div className="choice" role="tablist">{steps.map(([id, label]) => <button key={id} role="tab" aria-selected={id === step} className={id === step ? 'active' : ''} onClick={() => setStep(id)}>{label}{id === 'track' && plan.problems.length > 0 && <b className="count">{plan.problems.length}</b>}</button>)}</div>
+        <div className="choice steps-nav" role="tablist">{steps.map(([id, label]) => <button key={id} role="tab" aria-selected={id === step} className={id === step ? 'active' : ''} onClick={() => setStep(id)}>{label}{id === 'tasks' && plan.issues.length > 0 && <b className={`count ${plan.open.length ? '' : 'done'}`}>{plan.open.length || '✓'}</b>}</button>)}</div>
         <Content key={step} candidate={candidate} plan={plan} />
         {following && <button className="primary next" onClick={() => setStep(following[0])}>{t('Weiter', 'Next')}: {following[1]} →</button>}
     </>

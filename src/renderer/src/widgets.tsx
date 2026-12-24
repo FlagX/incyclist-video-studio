@@ -1,5 +1,6 @@
 import { type ReactNode, useEffect, useMemo, useState } from 'react'
 import { locate, planCandidate, planRoute } from '../../core/job'
+import { listIssues } from '../../core/issues'
 import { findProblems } from '../../core/problems'
 import type { Candidate, Interval } from '../../core/types'
 import { duration, num, parseDuration } from './i18n'
@@ -25,12 +26,17 @@ export const TimeInput = ({ value, label, onChange }: { value: number, label: st
 
 /** the same calculation as in the export */
 export const usePlan = (range: Interval | undefined) => {
-    const { track, placements, project: { cuts, markers } } = useStudio()
-    return useMemo(() => {
+    const { track, placements, project } = useStudio(), { cuts, markers, corrections, decisions, exportSettings: { fps } } = project
+    const plan = useMemo(() => {
         if (!track || !range) return undefined
-        const plan = planCandidate(range, { cuts, markers }, placements, track)
+        const plan = planCandidate(range, { cuts, markers, exportSettings: { fps } }, placements, track)
         return { ...plan, route: planRoute(plan, track), problems: findProblems(track, plan.kept, plan.joins) }
-    }, [track, placements, cuts, markers, range?.t0, range?.t1])
+    }, [track, placements, cuts, markers, fps, range?.t0, range?.t1])
+    return useMemo(() => {
+        if (!plan || !range) return undefined
+        const issues = listIssues(plan.problems, { corrections, cuts, markers, decisions }, range)
+        return { ...plan, issues, open: issues.filter(i => i.state === 'open') }
+    }, [plan, corrections, cuts, markers, decisions, range?.t0, range?.t1])
 }
 export type Plan = NonNullable<ReturnType<typeof usePlan>>
 

@@ -1,8 +1,10 @@
 // Drives the built app with the test ride: TESTDATA=<folder> node test/ui.mjs [folder for screenshots]
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import electron from 'electron'
+import ffmpeg from 'ffmpeg-static'
 import { _electron } from 'playwright-core'
 
 const root = path.resolve(import.meta.dirname, '..')
@@ -10,6 +12,9 @@ const data = path.resolve(process.env.TESTDATA ?? path.join(root, 'testdata'))
 const temp = mkdtempSync(path.join(os.tmpdir(), 'ivs-ui-'))
 const shots = path.resolve(process.argv[2] ?? path.join(temp, 'shots')), out = path.join(temp, 'export')
 mkdirSync(shots, { recursive: true }); mkdirSync(out)
+const photo = path.join(temp, 'Foto 100%.jpg'), broken = path.join(temp, 'kaputt.jpg')
+execFileSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=1600x1200', '-frames:v', '1', '-update', '1', path.join(temp, 'photo.jpg')])
+renameSync(path.join(temp, 'photo.jpg'), photo); writeFileSync(broken, 'no image')
 
 const app = await _electron.launch({ executablePath: process.env.APP ?? electron, args: [...(process.env.APP ? [] : [root]), `--user-data-dir=${path.join(temp, 'user')}`, '--lang=de'] })
 const page = await app.firstWindow()
@@ -94,7 +99,7 @@ try {
     // one click in the timeline: exactly where the first one is drawn
     const target = await project()
     const c = target.candidates[0], cut = target.cuts.find(x => x.t0 > c.t0 && x.t1 < c.t1)
-    const margin = (c.t1 - c.t0) * 0.04, view = { t0: c.t0 - margin, t1: c.t1 + margin }
+    const view = c
     const box = await canvas()
     const px = t => box.x + (t - view.t0) / (view.t1 - view.t0) * box.width
     await page.mouse.click(px((cut.t0 + cut.t1) / 2), box.y + 76)
@@ -109,6 +114,21 @@ try {
     check(await page.locator('.item.stop .toggle').count() === 0, 'filter by duration')
     await button('Filter zurücksetzen').click()
 
+    // the timeline ends where the candidate ends, also when zooming out
+    const clockAt = async x => { const b = await canvas(); await page.mouse.move(b.x + x, b.y + 150); return (await page.locator('.tip').innerText()).split(' · ')[0] }
+    await button('Ganzen Kandidaten zeigen').click()
+    await page.mouse.wheel(0, 3000)
+    const ends = await page.evaluate(([a, b]) => [a, b].map(t => new Date(t * 1000).toLocaleTimeString('de')), [c.t0, c.t1])
+    const shownEnds = [await clockAt(1), await clockAt((await canvas()).width - 1)]
+    const near = (a, b) => Math.abs(new Date(`2000-01-01T${a}`) - new Date(`2000-01-01T${b}`)) <= 2000
+    check(near(ends[0], shownEnds[0]) && near(ends[1], shownEnds[1]), `timeline shows only the candidate: ${shownEnds} (${ends})`)
+    // right click on a stop
+    await page.mouse.click(px((cut.t0 + cut.t1) / 2), box.y + 76, { button: 'right' })
+    await shot('8b-menu')
+    await page.getByRole('menuitem', { name: 'Behalten' }).click()
+    check(await removed() === stops - 1, 'right click keeps the stop')
+    await button('Rückgängig').click()
+
     // playing jumps over the cut
     const seconds = async () => { const [m, s] = (await page.locator('.controls output').innerText()).split(/\s/)[0].split(':').map(Number); return m * 60 + s }
     await page.locator('.item.stop .link').first().click()
@@ -122,7 +142,7 @@ try {
 
     // corrections
     await step('Strecke')
-    await button('Kandidat zeigen').click()
+    await button('Ganzen Kandidaten zeigen').click()
     await select(0.3, 0.4)
     await shot('9-track')
     await button('Linear von Start bis Ende').click()
@@ -148,6 +168,39 @@ try {
     await shot('9b-climb')
     await button('Rückgängig').click()
 
+    // the task list: a bump in the road that is not there
+    const before2 = await page.locator('.steps-nav .count').innerText().catch(() => '0')
+    await select(0.5, 0.52)
+    await page.getByLabel('Meter').fill('14')
+    await button('Mitte anheben um').click()
+    await step('Aufgaben')
+    const open = () => page.locator('.task.open').count()
+    const found = await open()
+    check(found >= 1, `${found} open tasks (before: ${before2})`)
+    await page.locator('.task.open .link').first().click()
+    await shot('9c-tasks')
+    await page.locator('.task.open').first().getByRole('button', { name: 'Ablehnen' }).click()
+    check(await open() === found - 1 && await page.locator('.task.kept').count() === 1, 'task dismissed')
+    await page.locator('.task.kept').getByRole('button', { name: 'Wieder öffnen' }).click()
+    check(await open() === found, 'task opened again')
+    // the same in the timeline
+    await page.locator('.task.open .link').first().click()
+    await button('Ganzen Kandidaten zeigen').click()
+    const issue = await page.locator('.task.open .link small').first().innerText()
+    const chips = await canvas()
+    let hit
+    for (let x = 4; x < chips.width && !hit; x += 6) { await page.mouse.move(chips.x + x, chips.y + 98); if (/Empfehlung/.test(await page.locator('.tip').innerText().catch(() => ''))) hit = x }
+    check(!!hit, `task is marked in the timeline (${issue})`)
+    await page.mouse.click(chips.x + hit + 2, chips.y + 98, { button: 'right' })
+    await shot('9d-task-menu')
+    await page.getByRole('menuitem').filter({ hasText: 'empfohlen' }).click()
+    const applied = (await project()).decisions
+    check(applied.length === 1 && applied[0].created.length === 1, `right click applies the recommendation: ${applied.map(d => d.solutions)}`)
+    for (let i = 0; i < 6 && await open(); i++) await page.locator('.task.open button.primary').first().click()
+    check(await open() === 0 && await page.getByText('Alles erledigt.').count() === 1, 'all tasks done')
+    check(await page.locator('.steps-nav .count').innerText() === '✓', 'the step shows that all tasks are done')
+    await shot('9e-tasks-done')
+
     // details
     await step('Angaben')
     await page.getByLabel('Titel').fill('Lahn & Ohm')
@@ -156,10 +209,20 @@ try {
     await button('Auswahl als Segment').click()
     check(await page.getByLabel('Name', { exact: true }).count() === 1, 'segment added')
     await page.locator('img.preview').waitFor()
+    const fromFilm = await page.locator('img.preview').getAttribute('src')
+    await answer([photo])
+    await button('Bild importieren').click()
+    await page.waitForFunction(old => { const i = document.querySelector('img.preview'); return i && i.src !== old && i.naturalWidth === 384 }, fromFilm)
+    check(await button('Wieder aus dem Film').count() === 1, 'JPG imported as preview image')
+    await answer([broken])
+    await button('Bild importieren').click()
+    await page.getByText('Dieses Bild kann nicht gelesen werden').waitFor()
+    check((await project()).candidates[0].previewImage === photo, 'an unreadable image is reported and changes nothing')
+    await page.locator('.messages .close').first().click()
     await shot('10-details')
 
     // test view
-    await step('Test & Export')
+    await step('Export')
     await page.waitForTimeout(600)
     await button('4×').click()
     await button('Von Anfang an abspielen').click()
@@ -175,7 +238,18 @@ try {
     check(await distance() !== far, `click in the profile: ${far} -> ${await distance()}`)
 
     await button('←').click()
-    await page.getByLabel('Auflösung').selectOption('720')
+    await page.getByLabel('Vorlage', { exact: true }).selectOption('small')
+    await page.locator('summary', { hasText: 'Einstellungen anpassen' }).click()
+    check(await page.getByLabel('Auflösung').inputValue() === '720', 'preset sets the resolution')
+    await page.getByLabel('Dateigröße').selectOption('bitrate')
+    await page.getByLabel('Bitrate', { exact: true }).fill('3')
+    await page.getByLabel('Bitrate', { exact: true }).press('Enter')
+    await button('Als Vorlage speichern').click()
+    await page.getByLabel('Name der Vorlage').fill('Meine Vorlage')
+    await page.getByLabel('Name der Vorlage').press('Enter')
+    await page.getByLabel('Für neue Projekte').check()
+    await shot('11b-preset')
+    check(await page.getByLabel('Vorlage', { exact: true }).locator('option:checked').innerText() === 'Meine Vorlage', 'own preset saved and selected')
     await answer([out])
     await button('2 Kandidaten exportieren').click()
     await page.waitForTimeout(2500)
@@ -190,6 +264,10 @@ try {
     // open the autosaved project again
     await page.waitForTimeout(1700)
     await page.reload()
+    const fresh = page.getByText('Es gibt ein nicht abgeschlossenes Projekt.')
+    await fresh.waitFor()
+    const kept = JSON.parse(await page.evaluate(() => window.studio.loadPresets()))
+    check(kept.presets[0].settings.bitrate === 3 && kept.defaultId === kept.presets[0].id, 'preset is still there after a restart')
     await button('Fortsetzen').click()
     await tab('Kandidaten')
     await page.locator('.candidate').nth(1).waitFor()
@@ -201,7 +279,7 @@ try {
     const look = async where => { const text = await page.locator('body').innerText(); const m = text.match(/.*([äöüß]|\b(und|der|die|das|nicht|Schnitt|Stopp|Strecke|Kandidat|Bild)\b).*/); if (m) german.push(`${where}: ${m[0]}`) }
     for (const name of ['Load', 'Reference point', 'Candidates']) { await tab(name); await look(name) }
     await page.locator('.candidate .open').first().click()
-    for (const name of ['Start/end', 'Stops', 'Track', 'Details', 'Test & export']) { await step(name); await page.evaluate(() => document.querySelectorAll('details').forEach(d => { d.open = true })); await look(name) }
+    for (const name of ['Start/end', 'Stops', 'Tasks', 'Track', 'Details', 'Export']) { await step(name); await page.evaluate(() => document.querySelectorAll('details').forEach(d => { d.open = true })); await look(name) }
     await shot('14-english')
     check(!german.length, `English complete ${german.join(' | ')}`)
     check(!problems.length, `no errors in the console ${[...new Set(problems)].slice(0, 5).join(' | ')}`)

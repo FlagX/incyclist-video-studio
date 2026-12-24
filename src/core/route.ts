@@ -46,9 +46,11 @@ const incyclistDistance = (a: { lat: number, lng: number }, b: { lat: number, ln
 const MIN_STEP = 1.2
 const RATES: Fps[] = [{ num: 24000, den: 1001 }, { num: 24, den: 1 }, { num: 25, den: 1 }, { num: 30000, den: 1001 }, { num: 30, den: 1 }]
 
-/** Incyclist changes the playback speed all the time, so more than 30 fps only costs decoder performance */
-export const outputFps = (source: number): Fps => {
+/** Incyclist changes the playback speed all the time, so more than 30 fps only costs decoder performance, unless the user wants it */
+export const outputFps = (source: number, wanted = 0): Fps => {
     let fps = source || 30
+    // more frames than there are would only be copies
+    if (wanted && wanted <= fps * 1.01) return wanted % 25 && Math.abs(fps - Math.round(fps)) > 0.01 ? { num: wanted * 1000, den: 1001 } : { num: wanted, den: 1 }
     while (fps > 35) fps /= 2
     return RATES.reduce((best, r) => Math.abs(r.num / r.den - fps) < Math.abs(best.num / best.den - fps) ? r : best)
 }

@@ -129,7 +129,8 @@ const encodeProxy = async (file: string, duration: number, target: string, dir: 
 
     await mkdir(dir, { recursive: true })
     const temp = target.replace(/\.mp4$/, '.part.mp4')
-    const encode = () => runDecoding(decoder => ['-y', ...decoder, '-i', file, '-map', '0:v:0', '-an', '-dn', '-sn', '-map_metadata', '-1',
+    const codec = (await readVideoInfo(file)).video?.codec
+    const encode = () => runDecoding(codec, decoder => ['-y', ...decoder, '-i', file, '-map', '0:v:0', '-an', '-dn', '-sn', '-map_metadata', '-1',
         '-vf', 'scale=-2:min(540\\,ih):flags=fast_bilinear,format=yuv420p', '-r', '30', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '27', '-g', '15', '-movflags', '+faststart', temp],
         { signal, onProgress: s => onProgress?.(Math.min(1, s / duration)) })
     try {

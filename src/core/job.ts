@@ -3,7 +3,7 @@ import { buildRoute, fileBases, type Fps, outputFps, type Piece, planPieces } fr
 import { findJoins, type Join, keptIntervals } from './suggest'
 import type { Placement } from './sync'
 import type { RideTrack } from './track'
-import type { Candidate, Interval, Project } from './types'
+import type { Candidate, ExportSettings, Interval, Project } from './types'
 
 /** finds the file and the time within it for a ride time */
 export const locate = (placements: Placement[], t: number) => {
@@ -18,11 +18,11 @@ export const locate = (placements: Placement[], t: number) => {
 export interface CandidatePlan { kept: Interval[], joins: Join[], pieces: Piece[], fps: Fps }
 
 /** What of the ride gets into the video of a candidate. The preview in the editor uses the same plan as the export. */
-export const planCandidate = (range: Interval, project: Pick<Project, 'cuts' | 'markers'>, placements: Placement[], track: RideTrack): CandidatePlan => {
+export const planCandidate = (range: Interval, project: Pick<Project, 'cuts' | 'markers'> & { exportSettings?: Pick<ExportSettings, 'fps'> }, placements: Placement[], track: RideTrack): CandidatePlan => {
     const kept = keptIntervals(range, placements, project.cuts)
     const joins = findJoins(kept, track, placements, project.cuts, project.markers)
     // all videos of a ride get the same frame rate
-    const fps = outputFps(placements[0]?.rec.chapters[0].fps ?? 30)
+    const fps = outputFps(placements[0]?.rec.chapters[0].fps ?? 30, project.exportSettings?.fps)
     return { kept, joins, fps, pieces: planPieces(kept, placements, fps, joins) }
 }
 

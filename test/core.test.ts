@@ -4,6 +4,8 @@ import { distanceBetween } from '../src/core/geo'
 import { parseGpx } from '../src/core/gpx'
 import { subtract } from '../src/core/intervals'
 import { planCandidate, planRoute } from '../src/core/job'
+import { listIssues, reopen, solve } from '../src/core/issues'
+import { BUILT_IN, readPresets, readSettings, sameSettings, STANDARD } from '../src/core/presets'
 import { findProblems } from '../src/core/problems'
 import { cutTime, fileBase, fileBases, outputFps, toRouteGpx } from '../src/core/route'
 import { findJoins, keptIntervals, mergeCuts, suggestCandidates, suggestCuts } from '../src/core/suggest'
@@ -260,12 +262,58 @@ describe('suggestions', () => {
         const bad = buildTrack(points, settings.track, wrong)
         const found = findProblems(bad, keptIntervals(whole, coverage, cuts), joins)
         const near = (kind: string, t: number) => found.find(p => p.kind === kind && p.t0 <= t && p.t1 >= t)
-        const gradient = near('gradient', spike + 12), speed = near('speed', track.t0 + 430)
-        expect(gradient?.fix).toBeDefined()
-        expect(speed?.fix).toBeDefined()
-        const fixes = [gradient, speed].map((p, i) => ({ ...(p!.fix as { correction: Correction }).correction, id: `f${i}` }))
-        const good = findProblems(buildTrack(points, settings.track, [...wrong, ...fixes]), keptIntervals(whole, coverage, cuts), joins)
-        expect(good.filter(p => p.kind === 'gradient' || p.kind === 'speed').length).toBeLessThan(found.filter(p => p.kind === 'gradient' || p.kind === 'speed').length)
+        expect(near('gradient', spike + 12)).toBeDefined()
+        expect(near('speed', track.t0 + 430)).toBeDefined()
+
+        // the task list: accept every recommendation, as often as there is something open
+        const kept2 = keptIntervals(whole, coverage, cuts)
+        let project = { ...settings, corrections: wrong as Correction[], cuts }
+        const list = () => listIssues(findProblems(buildTrack(points, settings.track, project.corrections), kept2, joins), project, whole)
+        const first = list()
+        expect(first.length).toBeGreaterThanOrEqual(2)
+        expect(first.every(i => i.state === 'open')).toBe(true)
+        const accept = () => { project = list().filter(i => i.state === 'open').reduce((p, i) => ({ ...p, ...solve(p, i, i.recommended) }), project) }
+        accept()
+        const once = list()
+        console.info(once.map(i => `${i.kind} ${i.value.toFixed(0)} ${i.state} ${i.tried.join('+')}`).join(', '))
+        expect(once.filter(i => i.state === 'solved').length).toBeGreaterThan(first.length / 2)
+        for (let i = 0; i < 4; i++) accept()
+        expect(list().filter(i => i.state === 'open')).toEqual([])
+    })
+
+    test('issues are dismissed, solved in another way and opened again', () => {
+        const problem = { id: 'gradient-100', kind: 'gradient' as const, t0: 100, t1: 130, value: 19, limit: 9 }
+        const other = { id: 'jump-500', kind: 'jump' as const, t0: 500, t1: 520, value: 80, marker: 'off:r1' }
+        const range = { t0: 0, t1: 1000 }
+        let project = defaultProject(), found: Parameters<typeof listIssues>[0] = [problem, other]
+        const list = () => listIssues(found, project, range), states = () => list().map(i => i.state)
+        const [gradient, jump] = list()
+        expect([gradient.recommended, jump.recommended]).toEqual(['smooth', 'marker'])
+        project = { ...project, ...solve(project, gradient, 'keep') }
+        expect(states()).toEqual(['kept', 'open'])
+        // a dismissed one stays dismissed if its edges are found a little differently, and counts only where it is
+        found = [{ ...problem, id: 'gradient-103', t0: 103 }, other]
+        expect(states()).toEqual(['kept', 'open'])
+        expect(listIssues([], project, { t0: 200, t1: 300 })).toEqual([])
+        // instead of that: limited, to what is plausible there
+        project = { ...project, ...solve(project, list()[0], 'limit') }
+        expect(project.corrections).toMatchObject([{ kind: 'ele-limit' }])
+        expect(project.decisions).toHaveLength(1)
+        // still there: open again, with the next solution
+        expect(list()[0]).toMatchObject({ state: 'open', tried: ['limit'], recommended: 'smooth' })
+        project = { ...project, ...solve(project, list()[0], 'smooth') }
+        found = [other]
+        expect(list()[0]).toMatchObject({ state: 'solved', tried: ['limit', 'smooth'] })
+        expect(project.corrections).toHaveLength(2)
+        // removed by hand, e.g. in the list of corrections
+        expect(listIssues(found, { ...project, corrections: [] }, range).map(i => i.kind)).toEqual(['jump'])
+        project = { ...project, ...reopen(project, list()[0]) }
+        expect([project.corrections, project.decisions]).toEqual([[], []])
+        project = { ...project, ...solve(project, list()[0], 'marker') }
+        expect(project.markers).toEqual({ 'off:r1': true })
+        expect(readProject(JSON.stringify(project))!.decisions).toEqual(project.decisions)
+        project = { ...project, ...reopen(project, listIssues([], project, range)[0]) }
+        expect(project.markers).toEqual({})
     })
 })
 
@@ -310,7 +358,8 @@ describe('files', () => {
         expect(project.version).toBe(2)
         expect(project.sync).toEqual({ clockOffset: 5, nudge: 1, adjust: {}, references: [] })
         expect(project.candidates.map(c => [c.id, c.country, c.description, c.next])).toEqual([['x', 'AT', 'd', 'y'], ['y', 'AT', 'd', 'x']])
-        expect(project.exportSettings).toEqual({ height: 720, quality: 'high', encoder: 'software', cropTo16x9: true })
+        expect(project.exportSettings).toEqual({ ...STANDARD, height: 720, crf: 18 })
+        expect(project.decisions).toEqual([])
         expect(project).not.toHaveProperty('segments')
         expect(readProject(JSON.stringify(project))).toEqual(project)
         expect(readProject('{"a":1}')).toBeUndefined()
@@ -320,5 +369,19 @@ describe('files', () => {
         expect(outputFps(59.94)).toEqual({ num: 30000, den: 1001 })
         expect(outputFps(50)).toEqual({ num: 25, den: 1 })
         expect(outputFps(120)).toEqual({ num: 30, den: 1 })
+        expect(outputFps(59.94, 60)).toEqual({ num: 60000, den: 1001 })
+        expect(outputFps(59.94, 25)).toEqual({ num: 25, den: 1 })
+        expect(outputFps(50, 50)).toEqual({ num: 50, den: 1 })
+        expect(outputFps(25, 60)).toEqual({ num: 25, den: 1 })
+    })
+    test('export presets', () => {
+        for (const settings of Object.values(BUILT_IN)) expect(readSettings(JSON.parse(JSON.stringify(settings)))).toEqual(settings)
+        expect(readSettings({ codec: 'x', height: 5, crf: 99, bitrate: 'a', encoder: 'hardware' })).toEqual({ ...STANDARD, encoder: 'hardware' })
+        expect(sameSettings(STANDARD, { ...STANDARD, bitrate: 50 })).toBe(true)
+        expect(sameSettings(STANDARD, { ...STANDARD, mode: 'bitrate' })).toBe(false)
+        const file = { presets: [{ id: 'a', name: 'Tacx', settings: { ...STANDARD, mode: 'bitrate' as const, bitrate: 20 } }], defaultId: 'a' }
+        expect(readPresets(JSON.stringify(file))).toEqual(file)
+        expect(readPresets('broken')).toEqual({ presets: [] })
+        expect(readPresets(undefined)).toEqual({ presets: [], defaultId: undefined })
     })
 })
