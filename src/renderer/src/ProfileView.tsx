@@ -81,7 +81,7 @@ export const ProfileView = ({ candidate }: { candidate: Candidate }) => {
         }
         g.textAlign = 'left'
         for (const s of samples.filter(s => s.cut)) {
-            g.strokeStyle = '#e67e22'; g.lineWidth = 1; g.setLineDash([4, 3])
+            g.strokeStyle = '#8a96a3'; g.lineWidth = 1; g.setLineDash([4, 3])
             g.beginPath(); g.moveTo(x(s.distance), TOP - 6); g.lineTo(x(s.distance), size.h - BOTTOM); g.stroke(); g.setLineDash([])
             g.fillStyle = INK; g.fillText('✂', x(s.distance) - 4, TOP - 11)
         }
@@ -100,7 +100,7 @@ export const ProfileView = ({ candidate }: { candidate: Candidate }) => {
             <ul className="legend right" aria-label={t('Steigung', 'Gradient')}>{GRADIENTS.map(g => <li key={g.color}><i style={{ background: g.color }} />{g.label}</li>)}</ul>
         </div>
         <div className="canvas">
-            <canvas ref={canvas} style={{ width: size.w, height: size.h }} aria-label={t('Höhenprofil und Geschwindigkeit des Kandidaten', 'Elevation profile and speed of the candidate')}
+            <canvas ref={canvas} style={{ width: size.w, height: size.h }} aria-label={t('Höhenprofil und Geschwindigkeit des Videos', 'Elevation profile and speed of the video')}
                 onPointerDown={e => { canvas.current!.setPointerCapture(e.pointerId); jump(e) }} onPointerMove={e => { setHover(position(e)); if (e.buttons & 1) jump(e) }} onPointerLeave={() => setHover(undefined)} />
             {h && <span className="tip" style={{ left: Math.min(size.w - 260, hover! + 12) }}>{km(h.distance)} · {num(h.ele)} m · {num(h.gradient, 1)} % · {num(h.kmh, 1)} km/h</span>}
         </div>

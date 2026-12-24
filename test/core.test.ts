@@ -8,8 +8,9 @@ import { listIssues, reopen, solve } from '../src/core/issues'
 import { BUILT_IN, readPresets, readSettings, sameSettings, STANDARD } from '../src/core/presets'
 import { findProblems } from '../src/core/problems'
 import { cutTime, fileBase, fileBases, outputFps, toRouteGpx } from '../src/core/route'
-import { findJoins, keptIntervals, mergeCuts, suggestCandidates, suggestCuts } from '../src/core/suggest'
-import { autoSync, placeRecordings, withReference } from '../src/core/sync'
+import { estimateSize, neededSpace, projectedSize, remainingSeconds, sumSizes } from '../src/core/size'
+import { findJoins, keptIntervals, mergeCuts, newCandidate, removedByCuts, replaceSuggestions, suggestCandidates, suggestCuts } from '../src/core/suggest'
+import { autoSync, isCertain, placeRecordings, withReference } from '../src/core/sync'
 import { buildTrack, gradientAt, markClimb, nearestTime, sampleTrack } from '../src/core/track'
 import { type Correction, defaultProject, readProject, type Recording } from '../src/core/types'
 // @ts-expect-error plain JavaScript, shared with the generator script
@@ -187,6 +188,13 @@ describe('sync', () => {
         }))
         const res = autoSync(recs, track, () => 0)
         expect(res).toMatchObject({ method: 'gps', confidence: 1 })
+        // no reference point needed, unless a recording is somewhere else or the match is poor
+        const placed = placeRecordings(recs, res.sync)
+        expect(isCertain(res, placed, track)).toBe(true)
+        expect(isCertain(res, [...placed, { rec: recs[0], t0: track.t1 + 5, t1: track.t1 + 100 }], track)).toBe(false)
+        expect(isCertain({ ...res, confidence: 0.4 }, placed, track)).toBe(false)
+        expect(isCertain({ ...res, method: 'motion' }, placed, track)).toBe(false)
+        expect([isCertain(undefined, placed, track), isCertain(res, placed, undefined), isCertain(res, [], track)]).toEqual([false, false, false])
         expect(Math.abs(placeRecordings(recs, res.sync)[0].t0 - ride.clips[0].t0)).toBeLessThan(0.7)
     })
 })
@@ -216,6 +224,65 @@ describe('suggestions', () => {
         const candidates = suggestCandidates(track, coverage, cuts, 'Test', () => 'DE')
         expect(candidates.map(c => [c.name, c.country])).toEqual([['Test 1', 'DE'], ['Test 2', 'DE']])
         expect(candidates.map(c => c.next)).toEqual([candidates[1].id, undefined])
+    })
+
+    describe('long ride', () => {
+        // 2 h at 6 m/s, with stops of 30 s after 32 and 80 min
+        const stops = [1920, 4800], T = 1_800_000_000
+        const ridden = (s: number) => 6 * (s - stops.reduce((sum, t) => sum + Math.min(30, Math.max(0, s - t)), 0))
+        const long = buildTrack(Array.from({ length: 7201 }, (_, s) => ({ t: T + s, lat: 50 + ridden(s) / 111195, lng: 8, ele: 200 })), settings.track)
+        const range = (a: number, b: number) => ({ t0: T + a, t1: T + b })
+        const minutes = (recs: { t0: number, t1: number }[], seconds?: number) => {
+            const cuts = suggestCuts(long, recs, settings.stops)
+            return suggestCandidates(long, recs, cuts, 'Test', () => '', seconds).map(c => [c.t0, c.t1].map(t => Math.round((t - T) / 60)))
+        }
+
+        test('one video per recording', () => {
+            // the second begins directly after the first, the third a few metres further on, the last one is too short
+            const recs = [range(0, 1500), range(1500, 3600), range(3610, 6000), range(6500, 6600)]
+            expect(minutes(recs)).toEqual([[0, 25], [25, 60], [60, 100]])
+            expect(minutes([...recs].reverse())).toEqual([[0, 25], [25, 60], [60, 100]])
+            // placed on top of each other: nothing is in two videos
+            expect(minutes([range(0, 1500), range(1200, 3600)])).toEqual([[0, 25], [25, 60]])
+        })
+
+        test('videos of about 30 minutes, split at a stop if there is one near', () => {
+            const [a, b, c, d, ...none] = minutes([range(0, 7200)], 1800)
+            expect(none).toEqual([])
+            // 32 min: the first stop
+            expect(a).toEqual([0, 32])
+            for (const [from, to] of [a, b, c, d]) { expect(to - from).toBeGreaterThanOrEqual(24); expect(to - from).toBeLessThanOrEqual(36) }
+            expect(b[1]).toBeLessThanOrEqual(c[0]); expect(c[1]).toBeLessThanOrEqual(d[0]); expect(d[1]).toBe(120)
+            // recordings are joined, but not over a part that was ridden with the camera off
+            expect(minutes([range(0, 900), range(905, 1900)], 1800)).toEqual([[0, 32]])
+            expect(minutes([range(0, 900), range(1000, 1900)], 1800)).toEqual([[0, 15], [17, 32]])
+        })
+    })
+
+    test('a video of the user replaces the untouched suggestion of the same part', () => {
+        const [a, b] = suggestCandidates(track, coverage, cuts, 'Test')
+        // from a recording: a little longer than the suggestion, which begins behind the first stop
+        const { candidates, replaced } = replaceSuggestions([a, b], { t0: a.t0 - 5, t1: a.t1 + 5 })
+        expect(replaced).toEqual([a])
+        expect(candidates.map(c => c.enabled)).toEqual([false, true])
+        expect(replaceSuggestions([a, b], { t0: a.t0 + 20, t1: a.t0 + 60 }).replaced).toEqual([a])
+        // only the edge in common, or changed by the user
+        expect(replaceSuggestions([a, b], { t0: a.t1 - 10, t1: b.t0 + 10 }).replaced).toEqual([])
+        expect(replaceSuggestions([{ ...a, suggested: undefined }], a).replaced).toEqual([])
+        expect(newCandidate(a, 'x', '').suggested).toBeUndefined()
+    })
+
+    test('counts what the cuts take out of the video only', () => {
+        const cut = (t0: number, t1: number, enabled = true) => ({ id: `${t0}`, source: 'stop' as const, enabled, t0, t1 })
+        const range = { t0: 1000, t1: 2000 }, filmed = [{ t0: 0, t1: 1500 }, { t0: 1600, t1: 3000 }]
+        // over the edge
+        expect(removedByCuts(range, filmed, [cut(400, 1010)])).toEqual({ count: 1, seconds: 10 })
+        expect(removedByCuts(range, filmed, [cut(400, 1000.5)])).toEqual({ count: 0, seconds: 0 })
+        // overlapping, and not removed
+        expect(removedByCuts(range, filmed, [cut(1100, 1130), cut(1120, 1150), cut(1200, 1300, false)])).toEqual({ count: 2, seconds: 50 })
+        // the camera was off
+        expect(removedByCuts(range, filmed, [cut(1510, 1590)])).toEqual({ count: 0, seconds: 0 })
+        expect(removedByCuts(range, filmed, [cut(1490, 1605)])).toEqual({ count: 1, seconds: 15 })
     })
 
     test('knows which joins change the position', () => {
@@ -373,6 +440,22 @@ describe('files', () => {
         expect(outputFps(59.94, 25)).toEqual({ num: 25, den: 1 })
         expect(outputFps(50, 50)).toEqual({ num: 50, den: 1 })
         expect(outputFps(25, 60)).toEqual({ num: 25, den: 1 })
+    })
+    test('size of the video and time left', () => {
+        const source = { width: 3840, height: 2160, fps: 30, seconds: 70 * 60 }
+        const { low, high } = estimateSize(STANDARD, source)
+        expect([low, high].map(b => Math.round(b / 1e9))).toEqual([11, 29])
+        expect(estimateSize(STANDARD, { ...source, width: 1920, height: 1080 })).toEqual({ low, high })
+        for (const s of [BUILT_IN.small, BUILT_IN.h265]) expect(estimateSize(s, source).high).toBeLessThan(high)
+        for (const s of [BUILT_IN.high, BUILT_IN.uhd]) expect(estimateSize(s, source).low).toBeGreaterThan(low)
+        const bitrate = estimateSize({ ...STANDARD, mode: 'bitrate', bitrate: 8 }, { ...source, seconds: 1000 })
+        expect((bitrate.low + bitrate.high) / 2).toBeCloseTo(1e9, -3)
+        const list = [{ low: 1, high: 2 }, { low: 3, high: 5 }]
+        expect(sumSizes(list)).toEqual({ low: 4, high: 7 })
+        expect([neededSpace(list), neededSpace([])]).toEqual([12, 0])
+        expect(remainingSeconds(60, 0.25)).toBe(180)
+        expect([remainingSeconds(5, 0.5), remainingSeconds(60, 0.001)]).toEqual([undefined, undefined])
+        expect([projectedSize(100, 0.5), projectedSize(100, 0.01)]).toEqual([200, undefined])
     })
     test('export presets', () => {
         for (const settings of Object.values(BUILT_IN)) expect(readSettings(JSON.parse(JSON.stringify(settings)))).toEqual(settings)

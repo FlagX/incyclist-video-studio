@@ -7,6 +7,16 @@ export interface Placement extends Interval { rec: Recording }
 export type SyncMethod = 'gps' | 'motion' | 'clock' | 'none'
 export interface SyncResult { sync: SyncState, method: SyncMethod, /** 0..1 */ confidence: number }
 
+/** below this the user is asked for a reference point */
+export const GOOD_MATCH = 0.5
+
+/** recordings that are completely before or after the ride */
+export const outsideRide = (placements: Placement[], ride: Interval) => placements.filter(p => p.t1 < ride.t0 || p.t0 > ride.t1)
+
+/** The GPS of the camera fits to the ride: no reference point is needed */
+export const isCertain = (result: { method: string, confidence: number } | undefined, placements: Placement[], ride: Interval | undefined): boolean =>
+    !!ride && placements.length > 0 && result?.method === 'gps' && result.confidence >= GOOD_MATCH && !outsideRide(placements, ride).length
+
 const QUARTER = 900
 
 const automaticStart = (rec: Recording, sync: SyncState) => rec.gpsStart ?? rec.created + sync.clockOffset

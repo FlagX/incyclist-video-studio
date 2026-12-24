@@ -1,13 +1,15 @@
 import { createReadStream } from 'node:fs'
-import { access, readFile, stat, writeFile } from 'node:fs/promises'
+import { access, readFile, stat, statfs, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { Readable } from 'node:stream'
 import { app, BrowserWindow, dialog, ipcMain, protocol, session, shell } from 'electron'
+import { Autosave, type Origin } from './autosave'
 import { CancelledError, setFfmpegPath } from './ffmpeg'
 import { exportCandidates, exportedFiles, type ExportJob } from './exporter'
 import { createProxy, expandFolders, measureMotion, scanVideos } from './media'
 import { previewPicture } from './picture'
 import { terrainElevations } from './terrain'
+import type { Question } from '../preload/api'
 
 const binary = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg'
 setFfmpegPath(app.isPackaged
@@ -21,6 +23,8 @@ let exporting: AbortController | undefined
 /** the user interface can only play files that have been opened by the user */
 const playable = new Set<string>()
 const userFile = (...parts: string[]) => path.join(app.getPath('userData'), ...parts)
+let autosaved: Autosave | undefined
+const autosave = () => (autosaved ??= new Autosave(userFile()))
 const exists = (file: string) => access(file).then(() => true, () => false)
 
 const serveMedia = async (request: Request): Promise<Response> => {
@@ -107,10 +111,14 @@ const handlers: Record<string, (...args: any[]) => unknown> = {
         const [file] = await choose({ properties: ['openFile'], filters: [PROJECT_FILTER] })
         return file ? { file, json: await readFile(file, 'utf8') } : undefined
     },
-    autosave: (json: string) => writeFile(userFile('autosave.json'), json),
-    loadAutosave: () => readFile(userFile('autosave.json'), 'utf8').catch(() => undefined),
+    autosave: (json: string, origin?: Origin) => autosave().save(json, origin),
+    loadAutosave: () => autosave().load(),
+    listBackups: () => autosave().list(),
+    loadBackup: (name: string) => autosave().loadBackup(name),
     savePresets: (json: string) => writeFile(userFile('presets.json'), json),
     loadPresets: () => readFile(userFile('presets.json'), 'utf8').catch(() => undefined),
+    freeSpace: async (dir: string) => { const { bavail, bsize } = await statfs(dir); return bavail * bsize },
+    ask: async (q: Question) => (await dialog.showMessageBox(window!, { type: q.warning ? 'warning' : 'question', message: q.message, detail: q.detail, buttons: [q.yes, q.no], defaultId: q.warning ? 1 : 0, cancelId: 1 })).response === 0,
     export: startExport,
     cancelExport: () => exporting?.abort(),
     reveal: (file: string) => shell.showItemInFolder(file)

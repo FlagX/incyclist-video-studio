@@ -12,9 +12,9 @@ export const Slider = ({ label, value, min, max, step = 1, unit, onChange }: { l
 
 export const Info = ({ children, kind = 'info' }: { children: ReactNode, kind?: 'info' | 'warn' | 'good' }) => <div className={`info ${kind}`}>{children}</div>
 
-/** time since the start of the ride, as text that can be edited */
-export const TimeInput = ({ value, label, onChange }: { value: number, label: string, onChange: (t: number) => void }) => {
-    const start = fullRange().t0, [text, setText] = useState<string>()
+/** time since the start of the ride, or since `zero`, as text that can be edited */
+export const TimeInput = ({ value, label, zero, onChange }: { value: number, label: string, zero?: number, onChange: (t: number) => void }) => {
+    const start = zero ?? fullRange().t0, [text, setText] = useState<string>()
     const apply = () => {
         const seconds = text === undefined ? undefined : parseDuration(text)
         if (seconds !== undefined) onChange(start + seconds)
@@ -42,14 +42,16 @@ export type Plan = NonNullable<ReturnType<typeof usePlan>>
 
 export const useThumbnail = (c: Candidate) => {
     const { placements } = useStudio()
-    const [picture, setPicture] = useState<string>()
+    const [picture, setPicture] = useState<string>(), [failed, setFailed] = useState(false)
     const at = locate(placements, c.previewT)
     const file = c.previewImage ?? at?.chapter.path, time = c.previewImage ? 0 : at?.time
     useEffect(() => {
+        setFailed(false)
         if (!file || time === undefined) { setPicture(undefined); return }
         let active = true
-        const timer = setTimeout(() => window.studio.thumbnail(file, time).then(p => { if (active) setPicture(p) }, () => { if (active) setPicture(undefined) }), 300)
+        const timer = setTimeout(() => window.studio.thumbnail(file, time).then(p => { if (active) setPicture(p) }, () => { if (active) { setPicture(undefined); setFailed(true) } }), 300)
         return () => { active = false; clearTimeout(timer) }
     }, [file, time])
-    return picture
+    /** `lost`: the image file that the user has chosen is missing or damaged */
+    return { picture, lost: failed && !!c.previewImage }
 }

@@ -1,11 +1,11 @@
 import { type DragEvent, useEffect, useState } from 'react'
-import type { Project } from '../../core/types'
 import { getLang, setLang, t } from './i18n'
 import { MapView } from './MapView'
+import { ContextMenu } from './Menu'
 import { CandidatesPanel, FilesPanel, SyncPanel } from './Panels'
 import { Player } from './Player'
 import { ProfileView } from './ProfileView'
-import { addCandidate, addCut, addFiles, dismiss, listenToMain, loadPresets, openProject, openTab, redo, removeItem, restoreAutosave, saveProject, seek, type Tab, undo, useStudio } from './store'
+import { addCandidate, addCut, addFiles, deleteSelected, dismiss, listenToMain, loadPresets, loadUnfinished, newProject, openProject, openTab, redo, restoreUnfinished, saveProject, seek, type Tab, undo, useCertainMatch, useStudio } from './store'
 import { Timeline } from './Timeline'
 
 const PANELS: Record<Tab, () => React.ReactNode> = { files: FilesPanel, sync: SyncPanel, candidates: CandidatesPanel }
@@ -13,7 +13,7 @@ const PANELS: Record<Tab, () => React.ReactNode> = { files: FilesPanel, sync: Sy
 const onKey = (e: KeyboardEvent) => {
     const target = e.target as HTMLElement
     const typing = target.matches('input:not([type=checkbox]):not([type=radio]):not([type=range]), textarea, select')
-    const { time, playing, selection, selectedId, tab, activeId } = useStudio.getState()
+    const { time, playing, selection, selectedId, tab, activeId, tool } = useStudio.getState()
     const ctrl = e.ctrlKey || e.metaKey, key = e.key.toLowerCase()
     if (ctrl && key === 's') { e.preventDefault(); void saveProject(); return }
     if (typing) return
@@ -27,27 +27,23 @@ const onKey = (e: KeyboardEvent) => {
             o: () => useStudio.setState({ selection: { t0: Math.min(time - 1, selection?.t0 ?? time - 1), t1: time } }),
             x: () => selection && addCut(selection),
             s: () => { if (selection && !(tab === 'candidates' && activeId)) { addCandidate(selection); useStudio.setState({ selection: undefined }) } },
-            delete: () => selectedId && removeItem(selectedId),
-            backspace: () => selectedId && removeItem(selectedId),
-            escape: () => useStudio.setState({ selection: undefined, selectedId: undefined, tool: 'select' })
+            delete: deleteSelected,
+            backspace: deleteSelected,
+            escape: () => useStudio.setState(selection || selectedId || tool !== 'select' ? { selection: undefined, selectedId: undefined, tool: 'select' } : { started: undefined })
         }
     if (actions[key]) { e.preventDefault(); actions[key]() }
 }
 
 export const App = () => {
-    const { tab, busy, messages, project, file, undoStack, redoStack, recordings, track, step, activeId } = useStudio()
+    const { tab, busy, messages, project, file, undoStack, redoStack, recordings, track, step, activeId, menu, unfinished, backups, exportProgress } = useStudio()
     const [, render] = useState(0)
-    const [autosave, setAutosave] = useState<string>()
-    const Panel = PANELS[tab]
+    const Panel = PANELS[tab], certain = useCertainMatch()
 
     useEffect(() => {
         const off = listenToMain()
         window.addEventListener('keydown', onKey)
         void loadPresets()
-        void window.studio.loadAutosave().then(json => {
-            try { if (json && (JSON.parse(json) as Project).videoFiles.length) setAutosave(json) }
-            catch { /* damaged: ignore */ }
-        })
+        void loadUnfinished()
         return () => { off(); window.removeEventListener('keydown', onKey) }
     }, [])
 
@@ -55,7 +51,7 @@ export const App = () => {
         e.preventDefault()
         void addFiles([...e.dataTransfer.files].map(f => window.studio.pathOf(f)))
     }
-    const tabs: [Tab, string][] = [['files', t('Einlesen', 'Load')], ['sync', t('Referenzpunkt', 'Reference point')], ['candidates', t('Kandidaten', 'Candidates')]]
+    const tabs: [Tab, string][] = [['files', t('Einlesen', 'Load')], ['sync', t('Referenzpunkt', 'Reference point')], ['candidates', t('Videos', 'Videos')]]
     const empty = !recordings.length && !track
     const testing = tab === 'candidates' && step === 'test' ? project.candidates.find(c => c.id === activeId) : undefined
 
@@ -65,21 +61,25 @@ export const App = () => {
             <span className="muted">{file?.split(/[\\/]/).at(-1)}</span>
             <button onClick={undo} disabled={!undoStack.length}>{t('Rückgängig', 'Undo')}</button>
             <button onClick={redo} disabled={!redoStack.length}>{t('Wiederholen', 'Redo')}</button>
-            <button onClick={openProject}>{t('Projekt öffnen …', 'Open project …')}</button>
+            <button onClick={newProject} disabled={empty || !!busy || !!exportProgress}>{t('Neues Projekt', 'New project')}</button>
+            <button disabled={!!busy || !!exportProgress} onClick={openProject}>{t('Projekt öffnen …', 'Open project …')}</button>
             <button onClick={saveProject} disabled={!project.videoFiles.length && !project.gpxFile}>{t('Speichern', 'Save')}</button>
             <button onClick={() => { setLang(getLang() === 'de' ? 'en' : 'de'); render(n => n + 1); useStudio.setState({}) }}>{getLang() === 'de' ? 'English' : 'Deutsch'}</button>
         </header>
         <Player />
         <MapView />
         <aside>
-            <nav>{tabs.map(([id, label], i) => <button key={id} className={tab === id ? 'active' : ''} onClick={() => openTab(id)}><b>{i + 1}</b> {label}</button>)}</nav>
+            <nav>{tabs.map(([id, label], i) => <button key={id} className={tab === id ? 'active' : ''} onClick={() => openTab(id)}><b>{i + 1}</b> {label}{id === 'sync' && certain && <small>{t('optional', 'optional')}</small>}</button>)}</nav>
             <div className="panel" key={tab}>
-                {empty && autosave && tab === 'files' && <p className="info good">{t('Es gibt ein nicht abgeschlossenes Projekt.', 'There is an unfinished project.')} <button onClick={() => { void restoreAutosave(autosave); setAutosave(undefined) }}>{t('Fortsetzen', 'Continue')}</button></p>}
+                {empty && unfinished && tab === 'files' && <p className="info good">{t('Es gibt ein nicht abgeschlossenes Projekt.', 'There is an unfinished project.')} <button onClick={() => restoreUnfinished()}>{t('Fortsetzen', 'Continue')}</button></p>}
                 <Panel />
+                {empty && backups.length > 0 && tab === 'files' && <><h2>{t('Frühere, nicht abgeschlossene Projekte', 'Earlier unfinished projects')}</h2>
+                    {backups.map(b => <div className="item" key={b.name}><button className="link" onClick={() => restoreUnfinished(b.name)}>{b.folder || t('Ohne Ordner', 'No folder')}<small>{new Date(b.changed).toLocaleString(getLang(), { dateStyle: 'medium', timeStyle: 'short' })} · {b.videos} {b.videos === 1 ? t('Aufnahmedatei', 'recording file') : t('Aufnahmedateien', 'recording files')}</small></button></div>)}</>}
             </div>
         </aside>
         {testing ? <ProfileView candidate={testing} /> : <Timeline />}
         {busy && <div className="busy"><p>{busy}</p></div>}
-        <div className="messages" role="alert">{messages.map(m => <p key={m.id} className={m.good ? 'good' : ''}>{m.text}<button className="close static" onClick={() => dismiss(m.id)}>×</button></p>)}</div>
+        {menu && <ContextMenu key={`${menu.x}-${menu.y}-${menu.title}`} {...menu} />}
+        <div className="messages" role="alert">{messages.map(m => <p key={m.id} className={m.good ? 'good' : ''}>{m.text}{m.action && <button onClick={() => { m.action!.run(); dismiss(m.id) }}>{m.action.label}</button>}<button className="close static" onClick={() => dismiss(m.id)}>×</button></p>)}</div>
     </div>
 }

@@ -78,6 +78,8 @@ const vibrationOf = (rows: number[][], scale: number): number | undefined => {
 
 export const parseTelemetry = (bytes: Uint8Array): TelemetryPayload => {
     const res: TelemetryPayload = { gps: [] }
+    // the Hero 11 writes both. GPS5 has one time and one fix for all samples, so they must not be mixed
+    const old: TelemetryPayload = { gps: [] }, precise: GpsSample[] = []
 
     for (const device of parseKlv(bytes, 0, bytes.length).filter(k => k.key === 'DEVC')) {
         for (const stream of parseKlv(bytes, device.start, device.end).filter(k => k.key === 'STRM')) {
@@ -92,22 +94,22 @@ export const parseTelemetry = (bytes: Uint8Array): TelemetryPayload => {
                 const type = get('TYPE')
                 for (const row of readRows(bytes, gps9, type ? text(bytes, type) : 'lllllllSS')) {
                     const [lat, lng, ele, speed, , days, secs, dop, fix] = scaled(row)
-                    res.gps.push({ lat, lng, ele, speed, fix, dop, utc: EPOCH_2000 + days * 86400 + secs })
+                    precise.push({ lat, lng, ele, speed, fix, dop, utc: EPOCH_2000 + days * 86400 + secs })
                 }
-                res.utc = res.gps.find(p => p.fix >= 2)?.utc
             }
-            else if (gps5 && !res.gps.length) {
+            else if (gps5 && !old.gps.length) {
                 const fixItem = get('GPSF'), dopItem = get('GPSP'), utcItem = get('GPSU')
                 const fix = fixItem ? readRows(bytes, fixItem)[0]?.[0] ?? 0 : 0
                 const dop = dopItem ? (readRows(bytes, dopItem)[0]?.[0] ?? 9999) / 100 : 99
                 for (const row of readRows(bytes, gps5)) {
                     const [lat, lng, ele, speed] = scaled(row)
-                    res.gps.push({ lat, lng, ele, speed, fix, dop })
+                    old.gps.push({ lat, lng, ele, speed, fix, dop })
                 }
-                if (utcItem) res.utc = parseGpsu(text(bytes, utcItem))
+                if (utcItem) old.utc = parseGpsu(text(bytes, utcItem))
             }
             if (accl) res.vibration = vibrationOf(readRows(bytes, accl), scales[0] || 1)
         }
     }
-    return res
+    const fixed = precise.find(p => p.fix >= 2)
+    return { ...res, ...(fixed || !old.gps.length ? { gps: precise, utc: fixed?.utc } : old) }
 }

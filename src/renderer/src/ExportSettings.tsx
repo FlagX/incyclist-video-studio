@@ -30,7 +30,7 @@ export const ExportSettingsForm = ({ seconds }: { seconds?: number }) => {
         <details><summary>{t('Einstellungen anpassen', 'Adjust the settings')}</summary>
             <label className="field">{t('Format', 'Format')}<select value={s.codec} onChange={e => set({ codec: e.target.value as ExportSettings['codec'], crf: Math.min(CRF_RANGE[1], Math.max(CRF_RANGE[0], s.crf + (e.target.value === 'h265' ? 3 : -3))) })}>
                 <option value="h264">{t('H.264 (läuft überall)', 'H.264 (plays everywhere)')}</option><option value="h265">H.265 / HEVC</option></select></label>
-            {s.codec === 'h265' && <p className="muted">{t('Kleinere Datei, aber nicht jedes Gerät kann H.265 abspielen. Bitte erst mit einem kurzen Kandidaten in Incyclist testen.', 'Smaller file, but not every device can play H.265. Please test it in Incyclist with a short candidate first.')}</p>}
+            {s.codec === 'h265' && <p className="muted">{t('Kleinere Datei, aber nicht jedes Gerät kann H.265 abspielen. Bitte erst mit einem kurzen Video in Incyclist testen.', 'Smaller file, but not every device can play H.265. Please test it in Incyclist with a short video first.')}</p>}
             <label className="field">{t('Auflösung', 'Resolution')}<select value={s.height} onChange={e => set({ height: Number(e.target.value) as ExportSettings['height'] })}>
                 {HEIGHTS.map(h => <option key={h} value={h}>{h === 0 ? t('Wie aufgenommen', 'As recorded') : h === 2160 ? '4K (2160p)' : `${h}p`}</option>)}</select></label>
             <label className="field">{t('Bildrate', 'Frame rate')}<select value={s.fps} onChange={e => set({ fps: Number(e.target.value) as ExportSettings['fps'] })}>

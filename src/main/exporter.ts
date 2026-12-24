@@ -1,9 +1,9 @@
-import { mkdir, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { buildRoute, type Fps, type Piece, pointAtRideTime, toRouteGpx, toRouteXml } from '../core/route'
 import type { RideTrack } from '../core/track'
 import type { ExportSettings, RoutePart } from '../core/types'
-import { runDecoding, runFfmpeg } from './ffmpeg'
+import { CancelledError, runDecoding, runFfmpeg } from './ffmpeg'
 import { readVideoInfo } from './media'
 import { PREVIEW_CROP, previewPicture } from './picture'
 
@@ -29,7 +29,16 @@ export interface ExportJob {
     track: RideTrack
 }
 
-export interface ExportProgress { item: number, step: 'video' | 'finish', progress: number }
+export interface ExportProgress {
+    item: number
+    step: 'video' | 'finish'
+    /** of this video, 0 to 1 */
+    progress: number
+    /** of all videos, 0 to 1 */
+    overall: number
+    /** size of all videos so far */
+    bytes: number
+}
 export interface ExportedRoute { id: string, title: string, xml: string, video: string, preview: string, distance: number, ascent: number, duration: number }
 
 export const exportedFiles = (base: string) => [`${base}.xml`, `${base}.gpx`, `${base}.mp4`, `${base}_preview.jpg`]
@@ -76,6 +85,12 @@ export const exportCandidates = async (job: ExportJob, onProgress: (p: ExportPro
         try { buildRoute(item.pieces, track, item.fps) }
         catch (err) { throw new Error(`"${item.title}": ${(err as Error).message}`) }
     }
+    // the preview images as well: an image file can be missing or damaged
+    const pictures: Buffer[] = []
+    for (const item of job.items) {
+        try { pictures.push(await previewPicture(item.preview.path, item.preview.time, signal)) }
+        catch (err) { throw signal?.aborted ? new CancelledError() : new Error(`"${item.title}": ${(err as Error).message}`) }
+    }
     const encoder = await chooseEncoder(settings, signal)
     await mkdir(job.dir, { recursive: true })
     const temp = path.join(job.dir, `.incyclist-export-${process.pid}-${Date.now()}`)
@@ -83,15 +98,12 @@ export const exportCandidates = async (job: ExportJob, onProgress: (p: ExportPro
     const results: ExportedRoute[] = []
 
     try {
-        // the preview images first as well: an image file can be missing or damaged
-        const pictures: Buffer[] = []
-        for (const item of job.items) {
-            try { pictures.push(await previewPicture(item.preview.path, item.preview.time, signal)) }
-            catch (err) { throw signal?.aborted ? err : new Error(`"${item.title}": ${(err as Error).message}`) }
-        }
+        const frames = (item: ExportItem) => item.pieces.reduce((s, p) => s + p.frames, 0)
+        const all = job.items.reduce((s, item) => s + frames(item), 0)
+        let before = 0, bytes = 0
         for (const [index, item] of job.items.entries()) {
             const { fps } = item, frameRate = fps.num / fps.den
-            const total = item.pieces.reduce((s, p) => s + p.frames, 0)
+            const total = frames(item)
             const encoded: Piece[] = [], files: string[] = []
             let done = 0, lostMarker = false
 
@@ -102,7 +114,11 @@ export const exportCandidates = async (job: ExportJob, onProgress: (p: ExportPro
                     '-vf', [`fps=${fps.num}/${fps.den}`, ...filters(settings)].join(','), '-frames:v', String(piece.frames), ...encoder,
                     // short distance between key frames: Incyclist jumps within the video. No B-frames: the pieces are joined without gaps
                     '-g', String(Math.round(frameRate)), '-bf', '0', '-video_track_timescale', String(fps.num), file],
-                    { signal, onProgress: s => onProgress({ item: index, step: 'video', progress: Math.min(1, (done + s * frameRate) / total) }) })
+                    { signal, onProgress: (s, size) => {
+                        const progress = Math.min(1, (done + s * frameRate) / total)
+                        onProgress({ item: index, step: 'video', progress, overall: (before + progress * total) / all, bytes: bytes + size })
+                    } })
+                bytes += (await stat(file)).size
 
                 // the end of a file can have fewer frames than announced: what counts is what is in the video
                 const frames = (await readVideoInfo(file)).video?.frames ?? 0
@@ -114,7 +130,8 @@ export const exportCandidates = async (job: ExportJob, onProgress: (p: ExportPro
             }
             if (!encoded.length) throw new Error(`No video for "${item.title}"`)
 
-            onProgress({ item: index, step: 'finish', progress: 1 })
+            before += total
+            onProgress({ item: index, step: 'finish', progress: 1, overall: before / all, bytes })
             const route = buildRoute(encoded, track, fps)
             const list = path.join(temp, `${index}.txt`)
             await writeFile(list, files.map(f => `file '${path.basename(f)}'`).join('\n'))

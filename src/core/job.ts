@@ -38,7 +38,7 @@ export const createExportJob = (project: Project, placements: Placement[], track
         const { kept, pieces, fps } = planCandidate(c, project, placements, track)
         const frame = locate(placements, c.previewT) ?? (kept[0] && locate(placements, kept[0].t0))
         const preview = c.previewImage ? { path: c.previewImage, time: 0 } : frame && { path: frame.chapter.path, time: frame.time }
-        if (!pieces.length || !preview) throw new Error(`"${c.name}": no video in this candidate`)
+        if (!pieces.length || !preview) throw new Error(`"${c.name}": nothing was filmed in this part`)
         return {
             id: c.id, title: c.name, base: bases[all.indexOf(c)], country: c.country, description: c.description, fps, pieces, preview,
             next: all.some(o => o.id === c.next) ? c.next : undefined,

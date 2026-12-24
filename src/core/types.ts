@@ -96,6 +96,8 @@ export interface Candidate extends Interval {
     /** id of the candidate that follows as Next-Video */
     next?: string
     parts: RoutePart[]
+    /** found automatically and not changed by the user since */
+    suggested?: boolean
 }
 
 export type Correction =

@@ -1,5 +1,5 @@
 /** Preview images and export formats, with a short generated clip */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import ffmpeg from 'ffmpeg-static'
@@ -8,7 +8,7 @@ import { STANDARD } from '../src/core/presets'
 import { outputFps } from '../src/core/route'
 import { buildTrack } from '../src/core/track'
 import { defaultProject, type ExportSettings } from '../src/core/types'
-import { exportCandidates } from '../src/main/exporter'
+import { exportCandidates, type ExportProgress } from '../src/main/exporter'
 import { runFfmpeg, setFfmpegPath } from '../src/main/ffmpeg'
 import { readVideoInfo } from '../src/main/media'
 import { previewPicture } from '../src/main/picture'
@@ -82,5 +82,33 @@ describe('export formats', () => {
     test('a missing preview image is reported before any video is encoded', async () => {
         const progress = run('missing', {}, file('missing.jpg'))
         await expect(progress).rejects.toThrow('"missing"')
+        expect(existsSync(file('missing'))).toBe(false)
+    })
+
+    const two = (name: string, second: string) => {
+        const fps = outputFps(60, 0)
+        const item = (id: string, image: string) => ({ id, title: id, base: id, country: 'DE', description: '', fps, parts: [], preview: { path: image, time: 0 }, pieces: [{ path: clip, start: 0, frames: 90, t: 1000 }] })
+        return { dir: file(name), settings: { ...STANDARD, height: 720 as const, speed: 'fast' as const }, track, items: [item('one', file('photo.jpg')), item('two', second)] }
+    }
+
+    test('two videos: nothing is encoded if the second preview image is missing, otherwise the progress is that of both', async () => {
+        const steps: ExportProgress[] = []
+        await expect(exportCandidates(two('both-missing', file('missing.jpg')), p => steps.push(p))).rejects.toThrow('"two"')
+        expect([steps, existsSync(file('both-missing'))]).toEqual([[], false])
+
+        await exportCandidates(two('both', clip), p => steps.push(p))
+        expect(readdirSync(file('both')).sort()).toEqual(['one', 'two'].flatMap(b => [`${b}.gpx`, `${b}.mp4`, `${b}.xml`, `${b}_preview.jpg`]))
+        steps.slice(1).forEach((p, i) => expect(p.overall).toBeGreaterThanOrEqual(steps[i].overall))
+        expect(steps.filter(p => p.step === 'finish').map(p => p.overall)).toEqual([0.5, 1])
+        const size = ['one', 'two'].reduce((s, b) => s + readFileSync(path.join(file('both'), `${b}.mp4`)).length, 0)
+        expect(steps.at(-1)!.bytes / size).toBeCloseTo(1, 1)
+    }, 60_000)
+
+    test('can be cancelled before the first video', async () => {
+        const abort = new AbortController()
+        const job = exportCandidates(two('cancelled', clip), () => {}, abort.signal)
+        abort.abort()
+        await expect(job).rejects.toThrow('cancelled')
+        expect(existsSync(file('cancelled'))).toBe(false)
     })
 })

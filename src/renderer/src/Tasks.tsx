@@ -1,8 +1,8 @@
-import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { Issue } from '../../core/issues'
 import type { Candidate, Solution } from '../../core/types'
-import { duration, km, num, t } from './i18n'
-import { currentSample, reopenIssue, setStep, showIssue, solveIssues, useStudio } from './store'
+import { km, num, t } from './i18n'
+import { currentSample, type MenuItem, reopenIssue, setStep, showIssue, sinceZero, solveIssues, useStudio } from './store'
 import { Info, type Plan } from './widgets'
 
 export const issueText = (i: Issue) => ({
@@ -18,10 +18,8 @@ const solutionText = (s: Solution) => ({
     linear: t('Geschwindigkeit linear machen', 'Make the speed linear'), cut: t('Herausschneiden', 'Cut out'), marker: t('Cut-Marker setzen', 'Set a cut marker'), keep: t('So lassen', 'Leave as it is')
 }[s])
 
-export const STATES = { open: { sign: '!', color: '#ff7b66' }, solved: { sign: '✓', color: '#6fd19b' }, kept: { sign: '–', color: '#93a1af' } }
+export const STATES = { open: { sign: '!', color: '#f0a83c' }, solved: { sign: '✓', color: '#6fd19b' }, kept: { sign: '–', color: '#93a1af' } }
 export const stateText = (i: Issue) => i.state === 'open' ? `${t('Empfehlung', 'Recommended')}: ${solutionText(i.recommended)}` : `${t('Erledigt', 'Done')}: ${solutionText(i.tried.at(-1)!)}`
-
-export interface MenuItem { label: string, hint?: string, run: () => void }
 
 export const issueMenu = (i: Issue): MenuItem[] => [
     ...i.options.filter(s => i.state === 'open' || s !== i.tried.at(-1)).sort((a, b) => Number(b === i.recommended) - Number(a === i.recommended)).map(s => ({
@@ -31,39 +29,13 @@ export const issueMenu = (i: Issue): MenuItem[] => [
     ...i.state === 'open' ? [] : [{ label: t('Wieder öffnen', 'Open again'), run: () => reopenIssue(i) }]
 ]
 
-/** opens upwards: it belongs to the timeline at the bottom of the window */
-export const ContextMenu = ({ x, y, title, items, onClose }: { x: number, y: number, title: ReactNode, items: MenuItem[], onClose: () => void }) => {
-    const box = useRef<HTMLDivElement>(null)
-    useEffect(() => {
-        box.current!.querySelector('button')?.focus()
-        const outside = (e: Event) => { if (!box.current?.contains(e.target as Node)) onClose() }
-        window.addEventListener('pointerdown', outside, true)
-        window.addEventListener('wheel', outside, true)
-        return () => { window.removeEventListener('pointerdown', outside, true); window.removeEventListener('wheel', outside, true) }
-    }, [])
-    const key = (e: KeyboardEvent) => {
-        // space and the arrow keys would control the player
-        e.stopPropagation()
-        const step = { ArrowDown: 1, ArrowUp: -1 }[e.key]
-        if (e.key === 'Escape') onClose()
-        if (!step) return
-        e.preventDefault()
-        const all = [...box.current!.querySelectorAll('button')]
-        all[(all.indexOf(document.activeElement as HTMLButtonElement) + step + all.length) % all.length].focus()
-    }
-    return <div className="menu" role="menu" ref={box} style={{ left: Math.min(x, window.innerWidth - 290), bottom: window.innerHeight - y }} onKeyDown={key}>
-        <strong>{title}</strong>
-        {items.map(i => <button key={i.label} role="menuitem" onClick={() => { i.run(); onClose() }}>{i.label}{i.hint && <small>{i.hint}</small>}</button>)}
-    </div>
-}
-
 const Task = ({ issue: i, onDecide }: { issue: Issue, onDecide: (s?: Solution) => void }) => {
     const { track, issueId } = useStudio(), open = i.state === 'open', card = useRef<HTMLDivElement>(null)
     const others = i.options.filter(s => open ? s !== i.recommended && s !== 'keep' : s !== i.tried.at(-1))
     const selected = i.id === issueId
     useEffect(() => { if (selected) card.current!.scrollIntoView({ block: 'nearest' }) }, [selected])
     return <div ref={card} className={`card task ${i.state} ${selected ? 'selected' : ''}`}>
-        <button className="link" onClick={() => showIssue(i)}><i style={{ background: STATES[i.state].color }}>{STATES[i.state].sign}</i><span>{issueText(i)}<small>{duration(i.t0 - track!.t0)} · {km(currentSample(track, i.t0)!.dist)}</small></span></button>
+        <button className="link" onClick={() => showIssue(i)}><i style={{ background: STATES[i.state].color }}>{STATES[i.state].sign}</i><span>{issueText(i)}<small>{sinceZero(i.t0)} · {km(currentSample(track, i.t0)!.dist)}</small></span></button>
         {open && i.tried.length > 0 && <small className="warn">{t('Noch nicht behoben mit', 'Not solved yet by')}: {i.tried.map(solutionText).join(', ')}</small>}
         <small>{stateText(i)}</small>
         <div className="row wrap">

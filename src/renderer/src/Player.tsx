@@ -2,13 +2,14 @@ import { useEffect, useMemo, useRef } from 'react'
 import { locate } from '../../core/job'
 import { keptIntervals } from '../../core/suggest'
 import { gradientAt } from '../../core/track'
-import { clock, duration, num, t } from './i18n'
-import { activeCandidate, currentSample, fullRange, seek, toggleCut, useStudio } from './store'
+import { clock, num, t } from './i18n'
+import { openPlaceMenu } from './Menu'
+import { activeCandidate, currentSample, endHere, fullRange, seek, sinceZero, startHere, toggleCut, useStudio } from './store'
 
 const Icon = ({ d }: { d: string }) => <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden><path d={d} fill="currentColor" /></svg>
 
 export const Player = () => {
-    const { time, playing, skipCuts, placements, project, media, track, tab, step, activeId, speed } = useStudio()
+    const { time, playing, skipCuts, placements, project, media, track, tab, step, activeId, speed, started } = useStudio()
     const video = useRef<HTMLVideoElement>(null)
     /** the time the player has set itself: no seek needed */
     const reported = useRef(0)
@@ -66,10 +67,10 @@ export const Player = () => {
     const slope = track && s ? gradientAt(track, s.dist) : 0
 
     return <section className="player">
-        <div className="screen">
+        <div className="screen" onContextMenu={e => { e.preventDefault(); if (track && tab === 'candidates' && !testing) openPlaceMenu(e, time, true) }}>
             <video ref={video} muted playsInline preload="auto" style={{ visibility: location && source?.url ? 'visible' : 'hidden' }} />
-            {!location && <p className="overlay">{placements.length ? t('Kamera war hier aus', 'Camera was off here') : t('Noch kein Video geladen', 'No video loaded yet')}</p>}
-            {location && !source?.url && <p className="overlay">{source?.error ?? `${t('Vorschau-Video wird erstellt', 'Creating preview video')} … ${num((source?.progress ?? 0) * 100)} %`}</p>}
+            {!location && <p className="overlay">{placements.length ? t('Kamera war hier aus', 'Camera was off here') : t('Noch keine Aufnahme geladen', 'No recording loaded yet')}</p>}
+            {location && !source?.url && <p className="overlay">{source?.error ?? `${t('Vorschau wird erstellt', 'Creating the preview')} … ${num((source?.progress ?? 0) * 100)} %`}</p>}
             {cut && <button className={`badge cut ${cut.enabled ? 'on' : ''}`} onClick={() => toggleCut(cut.id)}>{cut.enabled ? `✂ ${t('wird entfernt', 'will be removed')} · ${t('behalten', 'keep')}` : `${t('Stopp', 'Stop')} · ✂ ${t('entfernen', 'remove')}`}</button>}
             {s && <span className="badge values">{num(s.speed * 3.6, 1)} km/h · {num(s.ele)} m · {num(slope, 1)} %</span>}
         </div>
@@ -80,7 +81,11 @@ export const Player = () => {
             {[-10, -1, 1, 10].map(d => <button key={d} onClick={() => seek(time + d, true)}>{d > 0 ? '+' : '−'}{Math.abs(d)} s</button>)}
             <button title={t('Einzelbild (Alt+Pfeil)', 'Single frame (Alt+arrow)')} onClick={() => seek(time + 1 / 30, true)}>+1 {t('Bild', 'frame')}</button>
             {!testing && <label><input type="checkbox" checked={skipCuts} onChange={e => useStudio.setState({ skipCuts: e.target.checked })} />{t('Schnitte überspringen', 'Skip cuts')}</label>}
-            <output>{track || placements.length ? <>{duration(time - fullRange().t0)} <small>{clock(time)}</small></> : '–:––'}</output>
+            <output>{track || placements.length ? <>{sinceZero(time)} <small>{clock(time)}</small></> : '–:––'}</output>
+            {tab === 'candidates' && !testing && track && <span className="row edges">
+                <button onClick={() => startHere()}>{t('Video hier starten', 'Start video here')}</button>
+                <button className={started !== undefined && !activeId ? 'primary' : ''} disabled={!activeId && started === undefined} onClick={() => endHere()}>{t('Video hier beenden', 'End video here')}</button>
+            </span>}
         </div>
     </section>
 }

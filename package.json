@@ -1,7 +1,7 @@
 {
   "name": "incyclist-video-studio",
   "productName": "Incyclist Video Studio",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Creates Incyclist video routes (XML + MP4 + preview) from GoPro footage and a Garmin GPX recording",
   "author": "Incyclist community",
   "license": "GPL-3.0-or-later",

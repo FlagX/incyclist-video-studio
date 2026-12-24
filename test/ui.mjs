@@ -1,47 +1,14 @@
-// Drives the built app with the test ride: TESTDATA=<folder> node test/ui.mjs [folder for screenshots]
+// Drives the built app with the test ride, from the files to the exported videos: TESTDATA=<folder> node test/ui.mjs [folder for screenshots]
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import os from 'node:os'
+import { readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
-import electron from 'electron'
 import ffmpeg from 'ffmpeg-static'
-import { _electron } from 'playwright-core'
+import { data, withApp } from './app.mjs'
 
-const root = path.resolve(import.meta.dirname, '..')
-const data = path.resolve(process.env.TESTDATA ?? path.join(root, 'testdata'))
-const temp = mkdtempSync(path.join(os.tmpdir(), 'ivs-ui-'))
-const shots = path.resolve(process.argv[2] ?? path.join(temp, 'shots')), out = path.join(temp, 'export')
-mkdirSync(shots, { recursive: true }); mkdirSync(out)
-const photo = path.join(temp, 'Foto 100%.jpg'), broken = path.join(temp, 'kaputt.jpg')
-execFileSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=1600x1200', '-frames:v', '1', '-update', '1', path.join(temp, 'photo.jpg')])
-renameSync(path.join(temp, 'photo.jpg'), photo); writeFileSync(broken, 'no image')
-
-const app = await _electron.launch({ executablePath: process.env.APP ?? electron, args: [...(process.env.APP ? [] : [root]), `--user-data-dir=${path.join(temp, 'user')}`, '--lang=de'] })
-const page = await app.firstWindow()
-page.setDefaultTimeout(8000)
-const problems = []
-page.on('console', m => { if (['error', 'warning'].includes(m.type())) problems.push(m.text()) })
-page.on('pageerror', e => problems.push(e.message))
-const shot = name => page.screenshot({ path: path.join(shots, `${name}.png`) })
-const answer = files => app.evaluate(({ dialog }, filePaths) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths }) }, files)
-const check = (ok, text) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${text}`); if (!ok) process.exitCode = 1 }
-const tab = name => page.locator('nav').getByRole('button', { name }).click()
-const step = name => page.getByRole('tab', { name }).click()
-const button = name => page.getByRole('button', { name }).first()
-const canvas = () => page.locator('.canvas canvas').boundingBox()
-const project = () => page.evaluate(async () => { await new Promise(r => setTimeout(r, 1700)); return JSON.parse(await window.studio.loadAutosave()) })
-const select = async (from, to) => {
-    const box = await canvas()
-    await page.mouse.move(box.x + box.width * from, box.y + 150)
-    await page.mouse.down()
-    await page.mouse.move(box.x + box.width * to, box.y + 150, { steps: 5 })
-    await page.mouse.up()
-}
-
-try {
-    await page.evaluate(() => localStorage.setItem('lang', 'de'))
-    await page.reload()
-    await button('GPX-Datei wählen').waitFor()
+await withApp(async ({ page, temp, out, shot, check, canvas, answer, decide, questions, tab, step, button, project, select }) => {
+    const photo = path.join(temp, 'Foto 100%.jpg'), broken = path.join(temp, 'kaputt.jpg')
+    execFileSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=1600x1200', '-frames:v', '1', '-update', '1', path.join(temp, 'photo.jpg')])
+    renameSync(path.join(temp, 'photo.jpg'), photo); writeFileSync(broken, 'no image')
     await shot('1-start')
 
     // 1. a folder with everything in it, as it comes from the camera
@@ -56,6 +23,8 @@ try {
     await shot('2-sync-measuring')
     await page.getByText('Automatisch über Stopps und Bewegung abgeglichen').waitFor({ timeout: 90_000 })
     await shot('3-sync')
+    // only a change by the user is saved: do it once more by hand
+    await button('Automatisch abgleichen').click()
     const automatic = (await project()).sync
     await button('Stopp 1').click()
     await page.waitForTimeout(500)
@@ -72,11 +41,11 @@ try {
     check(!again.references.length && Math.abs(again.clockOffset - automatic.clockOffset) < 0.2, 'automatic matching gives the same result again')
 
     // 3. candidates
-    await button('Weiter: Kandidaten').click()
+    await button('Weiter: Videos').click()
     await page.locator('.candidate img').nth(1).waitFor({ timeout: 15_000 })
     check(await page.locator('.candidate').count() === 2, 'two candidates suggested')
     await shot('6-candidates')
-    await button('Kandidat anlegen').click()
+    await button('Video anlegen').click()
     check(await page.getByRole('tab', { name: 'Start/Ende' }).count() === 1, 'candidate from a recording')
     const edge = page.getByLabel('Start', { exact: true })
     await edge.fill('0:01:00')
@@ -85,12 +54,16 @@ try {
     await shot('7-range')
     await button('←').click()
     check(await page.locator('.candidate').count() === 3, 'three candidates')
+    check(await button('2 Videos exportieren').count() === 1, 'the suggestion with the same part is not exported any more')
     await page.locator('.candidate').filter({ hasNotText: '→' }).getByTitle('Löschen').first().waitFor()
     await button('Rückgängig').click()
     await button('Rückgängig').click()
     check(await page.locator('.candidate').count() === 2, 'undo')
 
     await page.locator('.candidate .open').first().click()
+    await page.getByRole('button', { name: 'Zeigen', exact: true }).first().click()
+    check((await page.locator('.controls output').innerText()).startsWith('0:00'), 'the clock starts with the open candidate')
+    await button('Ganzes Video zeigen').click()
     await step('Stopps')
     const removed = () => page.locator('.toggle.on').count()
     const stops = await removed()
@@ -116,7 +89,7 @@ try {
 
     // the timeline ends where the candidate ends, also when zooming out
     const clockAt = async x => { const b = await canvas(); await page.mouse.move(b.x + x, b.y + 150); return (await page.locator('.tip').innerText()).split(' · ')[0] }
-    await button('Ganzen Kandidaten zeigen').click()
+    await button('Ganzes Video zeigen').click()
     await page.mouse.wheel(0, 3000)
     const ends = await page.evaluate(([a, b]) => [a, b].map(t => new Date(t * 1000).toLocaleTimeString('de')), [c.t0, c.t1])
     const shownEnds = [await clockAt(1), await clockAt((await canvas()).width - 1)]
@@ -142,7 +115,7 @@ try {
 
     // corrections
     await step('Strecke')
-    await button('Ganzen Kandidaten zeigen').click()
+    await button('Ganzes Video zeigen').click()
     await select(0.3, 0.4)
     await shot('9-track')
     await button('Linear von Start bis Ende').click()
@@ -185,7 +158,7 @@ try {
     check(await open() === found, 'task opened again')
     // the same in the timeline
     await page.locator('.task.open .link').first().click()
-    await button('Ganzen Kandidaten zeigen').click()
+    await button('Ganzes Video zeigen').click()
     const issue = await page.locator('.task.open .link small').first().innerText()
     const chips = await canvas()
     let hit
@@ -251,7 +224,13 @@ try {
     await shot('11b-preset')
     check(await page.getByLabel('Vorlage', { exact: true }).locator('option:checked').innerText() === 'Meine Vorlage', 'own preset saved and selected')
     await answer([out])
-    await button('2 Kandidaten exportieren').click()
+    await decide(1)
+    await button('2 Videos exportieren').click()
+    await page.waitForTimeout(500)
+    const [question] = await questions()
+    check(['2 Videos exportieren?', 'zusammen', 'Geschätzte Größe', 'Frei: '].every(s => question.includes(s)) && !readdirSync(out).length, `asks before the export: ${question.replaceAll('\n', ' | ').replace(/Ordner.*/, '')}`)
+    await decide(0)
+    await button('2 Videos exportieren').click()
     await page.waitForTimeout(2500)
     await shot('12-exporting')
     await page.getByText('Fertig!').waitFor({ timeout: 120_000 })
@@ -261,28 +240,35 @@ try {
     const xml = readFileSync(path.join(out, 'DE_Lahn_Ohm.xml'), 'utf8')
     check(['<gpx-import>', '<title>Lahn &amp; Ohm</title>', '<next-video>', '<cut time=', '<segment name='].every(s => xml.includes(s)), 'gpx-import with title, next-video, cuts and segments')
 
-    // open the autosaved project again
+    // open the autosaved project again, the preview image has been moved in the meantime
     await page.waitForTimeout(1700)
+    renameSync(photo, path.join(temp, 'anderswo.jpg'))
     await page.reload()
     const fresh = page.getByText('Es gibt ein nicht abgeschlossenes Projekt.')
     await fresh.waitFor()
     const kept = JSON.parse(await page.evaluate(() => window.studio.loadPresets()))
     check(kept.presets[0].settings.bitrate === 3 && kept.defaultId === kept.presets[0].id, 'preset is still there after a restart')
     await button('Fortsetzen').click()
-    await tab('Kandidaten')
+    await tab('Videos')
     await page.locator('.candidate').nth(1).waitFor()
     check(await page.getByText('Lahn & Ohm').count() > 0, 'unfinished project restored')
+
+    await page.getByText('Vorschaubild fehlt').waitFor()
+    await page.locator('.candidate .open').first().click()
+    await step('Angaben')
+    await page.getByText('Das gewählte Bild wurde nicht gefunden').waitFor()
+    await button('Wieder aus dem Film').click()
+    await page.locator('img.preview').waitFor()
+    check(await page.getByText('Das gewählte Bild wurde nicht gefunden').count() === 0, 'a missing preview image is reported and can be replaced')
+    await button('←').click()
 
     // nothing German is left in English
     await button('English').click()
     const german = []
-    const look = async where => { const text = await page.locator('body').innerText(); const m = text.match(/.*([äöüß]|\b(und|der|die|das|nicht|Schnitt|Stopp|Strecke|Kandidat|Bild)\b).*/); if (m) german.push(`${where}: ${m[0]}`) }
-    for (const name of ['Load', 'Reference point', 'Candidates']) { await tab(name); await look(name) }
+    const look = async where => { const text = await page.locator('body').innerText(); const m = text.match(/.*([äöüß]|\b(und|der|die|das|nicht|Schnitt|Stopp|Strecke|Aufnahme|Aufnahmen|Bild)\b).*/); if (m) german.push(`${where}: ${m[0]}`) }
+    for (const name of ['Load', 'Reference point', 'Videos']) { await tab(name); await look(name) }
     await page.locator('.candidate .open').first().click()
     for (const name of ['Start/end', 'Stops', 'Tasks', 'Track', 'Details', 'Export']) { await step(name); await page.evaluate(() => document.querySelectorAll('details').forEach(d => { d.open = true })); await look(name) }
     await shot('14-english')
     check(!german.length, `English complete ${german.join(' | ')}`)
-    check(!problems.length, `no errors in the console ${[...new Set(problems)].slice(0, 5).join(' | ')}`)
-}
-catch (err) { await shot('error'); console.error(err.message.split('\n').slice(0, 6).join('\n'), problems); process.exitCode = 1 }
-finally { await app.close(); if (process.argv[2]) console.log(`screenshots: ${shots}`); rmSync(temp, { recursive: true, force: true }) }
+})

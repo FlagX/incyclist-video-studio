@@ -9,8 +9,8 @@ class StalledError extends Error { constructor() { super('ffmpeg: no progress') 
 
 interface RunOptions {
     signal?: AbortSignal
-    /** seconds of output written so far */
-    onProgress?: (seconds: number) => void
+    /** seconds and bytes of output written so far */
+    onProgress?: (seconds: number, bytes: number) => void
     onData?: (chunk: Buffer) => void
     /** give up if the output does not grow for this time (ms) */
     stallTimeout?: number
@@ -27,7 +27,7 @@ export const runFfmpeg = (args: string[], { signal, onProgress, onData, stallTim
         const errors: string[] = []
         let rest = ''
         const abort = () => p.kill('SIGKILL')
-        let stalled = false, written = 0
+        let stalled = false, written = 0, bytes = 0
         let timer: NodeJS.Timeout | undefined
         const watch = () => {
             if (!stallTimeout) return
@@ -42,10 +42,11 @@ export const runFfmpeg = (args: string[], { signal, onProgress, onData, stallTim
             rest = lines.pop() ?? ''
             for (const line of lines) {
                 const m = /^(\w+)=(.*)$/.exec(line)
-                if (m?.[1] === 'out_time_us') {
+                if (m?.[1] === 'total_size') bytes = Number(m[2]) || 0
+                else if (m?.[1] === 'out_time_us') {
                     const time = Number(m[2])
                     if (time > written) { written = time; watch() }
-                    if (time >= 0) onProgress?.(time / 1e6)
+                    if (time >= 0) onProgress?.(time / 1e6, bytes)
                 }
                 else if (!m && line.trim()) { errors.push(line); if (errors.length > 20) errors.shift() }
             }

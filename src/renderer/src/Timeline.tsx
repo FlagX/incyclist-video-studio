@@ -5,9 +5,10 @@ import type { Cut, Interval } from '../../core/types'
 import { gradientColor } from './gradient'
 import { clock, duration, km, num, t } from './i18n'
 import {
-    addCandidate, addCut, closeCandidate, currentSample, endGroup, fullRange, matchTime, openCandidate, removeItem, seek, setEdge, setMarker, setStep, setView, showIssue, showRange, toggleCut, updateCut, useStudio, viewRange
+    addCandidate, addCut, closeCandidate, currentSample, endGroup, fullRange, matchTime, openCandidate, seek, setEdge, setStep, setView, showIssue, sinceZero, timeZero, toggleCut, updateCut, useStudio, viewRange
 } from './store'
-import { ContextMenu, issueMenu, issueText, type MenuItem, STATES, stateText } from './Tasks'
+import { openCutMenu, openMenu, openPlaceMenu } from './Menu'
+import { issueMenu, issueText, STATES, stateText } from './Tasks'
 import { usePlan } from './widgets'
 
 const RULER = 18, CANDIDATES = 24, CLIPS = 16, STOPS = 20, GAP = 4
@@ -17,20 +18,19 @@ const ISSUE_R = 8, ISSUES = 2 * ISSUE_R + GAP
 const CHIP = 18
 const EDGE = 5
 
-const C = { text: '#93a1af', grid: '#2a323b', candidate: '#1f9d55', off: '#4b5661', clip: '#1d7fd1', cut: '#e67e22', speed: '#5dade2', ele: '#a3b18a', raw: '#c0392b', select: '#f1c40f', cursor: '#ffffff' }
+const C = { text: '#93a1af', grid: '#2a323b', candidate: '#1f9d55', off: '#4b5661', clip: '#1d7fd1', cut: '#8a96a3', speed: '#5dade2', ele: '#e6ebf0', raw: '#c0392b', select: '#7cc0f5', cursor: '#ffffff' }
 
 type Drag = { kind: 'select', from: number } | { kind: 'edge', id: string, type: 'cut' | 'candidate', edge: 't0' | 't1' } | { kind: 'pan', x: number, view: Interval }
 
 export const Timeline = () => {
     const state = useStudio()
-    const { track, points, placements, project, time, view, selection, selectedId, tool, tab, step: editing, activeId, issueId } = state
+    const { track, points, placements, project, time, view, selection, selectedId, tool, tab, step: editing, activeId, issueId, started } = state
     const active = tab === 'candidates' ? project.candidates.find(c => c.id === activeId) : undefined
     // an open candidate is all there is
     const shown = <T extends Interval>(list: T[]) => active ? list.filter(i => i.t0 < active.t1 && i.t1 > active.t0) : list
     const cuts = shown(project.cuts)
     const plan = usePlan(active), issues = plan?.issues ?? []
     const TOP = ISSUE_Y + (issues.length ? ISSUES : 0)
-    const [menu, setMenu] = useState<{ x: number, y: number, title: string, items: MenuItem[] }>()
     const canvas = useRef<HTMLCanvasElement>(null)
     const drag = useRef<Drag>(undefined)
     const downX = useRef(0)
@@ -95,10 +95,11 @@ export const Timeline = () => {
 
         // ruler
         const step = [1, 2, 5, 10, 30, 60, 120, 300, 600, 1800, 3600].find(s => s / (view.t1 - view.t0) * size.w > 70) ?? 7200
-        for (let s = Math.ceil((view.t0 - range.t0) / step) * step; range.t0 + s <= view.t1; s += step) {
-            const px = x(range.t0 + s)
+        const zero = timeZero()
+        for (let s = Math.ceil((view.t0 - zero) / step) * step; zero + s <= view.t1; s += step) {
+            const px = x(zero + s)
             g.fillStyle = C.grid; g.fillRect(px, RULER - 4, 1, size.h)
-            g.fillStyle = C.text; g.fillText(duration(s), px + 4, RULER / 2)
+            g.fillStyle = C.text; g.fillText(sinceZero(zero + s), px + 4, RULER / 2)
         }
         for (const c of active ? [active] : project.candidates) {
             const b = box(c, RULER, CANDIDATES, c.enabled || c.id === active?.id ? C.candidate : C.off)
@@ -106,6 +107,14 @@ export const Timeline = () => {
             label(c.name, b.a, b.w, RULER + CANDIDATES / 2)
             for (const p of c.parts) box(p, RULER + CANDIDATES - 4, 3, '#fff')
             if (c.id === active?.id) { g.strokeStyle = C.cursor; g.lineWidth = 2; g.strokeRect(b.a + 1, RULER + 1, b.w - 2, CANDIDATES - 2) }
+        }
+        if (started !== undefined && !active) {
+            // the video that has no end yet
+            const b = box({ t0: started, t1: Math.max(started, time) }, RULER, CANDIDATES, '#1d4f7c')
+            if (b) {
+                g.strokeStyle = C.select; g.lineWidth = 2; g.setLineDash([5, 4]); g.strokeRect(b.a + 1, RULER + 1, Math.max(1, b.w - 2), CANDIDATES - 2); g.setLineDash([])
+                label(t('Neues Video', 'New video'), b.a, b.w, RULER + CANDIDATES / 2)
+            }
         }
         placements.forEach((p, i) => {
             if (!shown([p]).length) return
@@ -155,6 +164,8 @@ export const Timeline = () => {
             const every = Math.max(1, Math.floor(points.length * (view.t1 - view.t0) / (range.t1 - range.t0) / size.w / 2))
             points.forEach((p, i) => { if (i % every === 0 && p.ele !== undefined && p.t >= view.t0 && p.t <= view.t1) g.lineTo(x(p.t), y(p.ele)) })
             g.strokeStyle = C.raw; g.globalAlpha = 0.55; g.lineWidth = 1; g.stroke(); g.globalAlpha = 1
+            // the cleaned profile on top
+            chart(track.ele, 1, low - pad, high + pad, eleY, C.ele, false)
             g.fillStyle = C.text
             g.fillText(`${num(max)} km/h`, 6, speedY + 8)
             g.fillText(`${num(high)} m`, 6, eleY + 8); g.fillText(`${num(low)} m`, 6, eleY + chartH - 8)
@@ -167,7 +178,7 @@ export const Timeline = () => {
             if (c.enabled) { g.fillStyle = C.cut; g.fill() }
             else { g.strokeStyle = C.cut; g.lineWidth = 1.5; g.stroke() }
             if (c.id === selectedId) { g.strokeStyle = C.cursor; g.lineWidth = 2; g.stroke() }
-            g.fillStyle = c.enabled ? '#1b1207' : C.cut; g.textAlign = 'center'; g.fillText(c.enabled ? '✂' : '⏸', (a + b) / 2, STOP_Y + STOPS / 2 + 1); g.textAlign = 'left'
+            g.fillStyle = c.enabled ? '#14181d' : C.cut; g.textAlign = 'center'; g.fillText(c.enabled ? '✂' : '⏸', (a + b) / 2, STOP_Y + STOPS / 2 + 1); g.textAlign = 'left'
         }
         g.textAlign = 'center'
         // the selected one last: on top
@@ -188,7 +199,7 @@ export const Timeline = () => {
         }
         if (selection) { g.globalAlpha = 0.3; box(selection, RULER, size.h - RULER, C.select); g.globalAlpha = 1 }
         g.fillStyle = C.cursor; g.fillRect(x(time) - 0.5, 0, 1.5, size.h)
-    }, [track, points, placements, project, time, view, selection, selectedId, size, active, plan, issueId])
+    }, [track, points, placements, project, time, view, selection, selectedId, size, active, plan, issueId, started])
 
     const edgeOf = (px: number, i: Interval) => Math.abs(px - x(i.t0)) <= EDGE ? 't0' as const : Math.abs(px - x(i.t1)) <= EDGE ? 't1' as const : undefined
     const hit = (px: number, py: number): { id: string, type: 'cut' | 'candidate', chip?: boolean, edge?: 't0' | 't1' } | undefined => {
@@ -267,19 +278,12 @@ export const Timeline = () => {
 
     const contextMenu = (e: MouseEvent) => {
         e.preventDefault()
+        if (tool !== 'select') return
         const { px, py } = position(e), issue = issueAt(px, py), target = hit(px, py)
-        const open = (title: string, items: MenuItem[]) => setMenu({ x: e.clientX, y: e.clientY, title, items })
-        if (issue) { showIssue(issue, false); open(issueText(issue), issueMenu(issue)); return }
+        if (issue) { showIssue(issue, false); openMenu(e, issueText(issue), issueMenu(issue)); return }
         const cut = target?.type === 'cut' ? cuts.find(c => c.id === target.id) : undefined
-        if (!cut) return
-        useStudio.setState({ selectedId: cut.id, playing: false })
-        const join = plan?.joins.find(j => j.key === cut.id)
-        open(`${cut.source === 'stop' ? t('Stopp', 'Stop') : t('Schnitt', 'Cut')} · ${duration(cut.t1 - cut.t0)}`, [
-            { label: cut.enabled ? t('Behalten', 'Keep') : t('Entfernen', 'Remove'), run: () => toggleCut(cut.id) },
-            ...join ? [join.marker ? { label: t('Ohne Cut-Marker', 'Without cut marker'), run: () => setMarker(cut.id, false) } : { label: t('Mit Cut-Marker', 'With cut marker'), run: () => setMarker(cut.id, true) }] : [],
-            { label: t('Im Video zeigen', 'Show in the video'), run: () => { seek(cut.t0 - 2); showRange(cut, 60) } },
-            ...cut.source === 'manual' ? [{ label: t('Schnitt löschen', 'Delete the cut'), run: () => removeItem(cut.id) }] : []
-        ])
+        if (cut) openCutMenu(e, cut, plan?.joins.find(j => j.key === cut.id))
+        else if (track) openPlaceMenu(e, timeAt(px))
     }
 
     const h = hover && currentSample(track, hover.t)
@@ -291,15 +295,15 @@ export const Timeline = () => {
                 ? <>
                     <strong>{duration(selection.t1 - selection.t0)}{sel && ` · ${km(sel.b.dist - sel.a.dist)}`}</strong>
                     <button className="primary" onClick={() => addCut(selection)}>{t('Herausschneiden', 'Cut out')} <kbd>X</kbd></button>
-                    {!active && <button onClick={() => { addCandidate(selection); useStudio.setState({ selection: undefined }) }}>{t('Als neuer Kandidat', 'As new candidate')} <kbd>S</kbd></button>}
+                    {!active && <button onClick={() => { addCandidate(selection); useStudio.setState({ selection: undefined }) }}>{t('Als neues Video', 'As new video')} <kbd>S</kbd></button>}
                     {active && <button onClick={() => setStep('track')}>{t('Höhe/Geschwindigkeit korrigieren', 'Correct elevation/speed')}</button>}
                     <button className="right" onClick={() => setView(selection)}>{t('Auswahl zeigen', 'Show selection')}</button>
                 </>
                 : <>
                     <span className="muted">{issues.length ? t('Rechtsklick auf ! oder ✂: Lösung wählen · Klick auf ✂: Stopp entfernen oder behalten · Ziehen: Bereich wählen · Mausrad: Zoom', 'Right-click ! or ✂: choose a solution · click ✂: remove or keep a stop · drag: select a range · wheel: zoom') : track
-                        ? t('✂ anklicken: Stopp entfernen oder behalten · Ziehen: Bereich wählen · Mausrad: Zoom · Umschalt+Mausrad: verschieben', 'Click ✂: remove or keep a stop · drag: select a range · wheel: zoom · shift+wheel: scroll')
+                        ? t('✂ anklicken: Stopp entfernen oder behalten · Rechtsklick: Video starten oder beenden · Ziehen: Bereich wählen · Mausrad: Zoom · Umschalt+Mausrad: verschieben', 'Click ✂: remove or keep a stop · right-click: start or end a video · drag: select a range · wheel: zoom · shift+wheel: scroll')
                         : t('Hier erscheinen Geschwindigkeit und Höhenprofil', 'Speed and elevation will appear here')}</span>
-                    <button className="right" onClick={() => setView(viewRange())}>{active ? t('Ganzen Kandidaten zeigen', 'Show whole candidate') : t('Alles zeigen', 'Show all')}</button>
+                    <button className="right" onClick={() => setView(viewRange())}>{active ? t('Ganzes Video zeigen', 'Show whole video') : t('Alles zeigen', 'Show all')}</button>
                     {active && <button onClick={closeCandidate}>{t('Zur ganzen Fahrt', 'Back to the whole ride')}</button>}
                 </>}
         </div>
@@ -308,6 +312,5 @@ export const Timeline = () => {
             {hover?.issue && <span className="tip" style={{ left: Math.max(0, Math.min(size.w - 380, hover.x + 12)) }}>{issueText(hover.issue)} · {stateText(hover.issue)}</span>}
             {hover && !hover.issue && h && <span className="tip" style={{ left: Math.min(size.w - 280, hover.x + 12) }}>{clock(hover.t)} · {km(h.dist)} · {num(h.speed * 3.6)} km/h · {num(h.ele)} m · {num(gradientAt(track!, h.dist), 1)} %</span>}
         </div>
-        {menu && <ContextMenu {...menu} onClose={() => setMenu(undefined)} />}
     </section>
 }
